@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221t'
+__version__ = '20261221u'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -3672,6 +3672,7 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
         except JceClientDisconnected :
             return False 
         except Exception as gh_error :
+            _backup_record (False )
             log (f'[{ch.slug}] 歌华备用线路不可用，回退 BK: {type(gh_error).__name__}: {str(gh_error)[:80]}', min_interval=10.0)
             try :
                 ch .mode = 'bk'

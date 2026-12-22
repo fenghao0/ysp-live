@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221u'
+__version__ = '20261221v'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2862,6 +2862,13 @@ LOGOS_DIR =os .path .join (os .path .dirname (os .path .abspath (__file__ )),'lo
 UA ='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
 REFRESH_INTERVAL =5 
 IDLE_TIMEOUT =120 
+# 空闲重播秒开：停看超过 IDLE_TIMEOUT 但未超过该时长时，保留旧分片缓冲先起播，
+# 后台异步拉新时移窗口平滑追加，避免前台同步等 JCE 重新签名导致首屏卡 1~2 秒。
+# 设 0 可关闭（恢复为空闲后全量重拉）。
+try :
+    REPLAY_REUSE_MAX_AGE =float (os .environ .get ('YSP_REPLAY_REUSE_AGE','600.0'))
+except (TypeError ,ValueError ):
+    REPLAY_REUSE_MAX_AGE =600.0 
 LINK_IDLE_TIMEOUT =15.0 
 WINDOW =300 
 MAX_SEGS =120 
@@ -3837,9 +3844,19 @@ def ensure_channel (ch ):
             wait_only =True 
         else :
             thread_dead =ch .thread is None or not ch .thread .is_alive ()
-            cache_stale =now -ch .last_ok >IDLE_TIMEOUT or (not ch .segments and (not ch .bk_playlist )and (not ch .gehua_playlist ))
-            jce_stale =ch.mode == 'jce' and bool (ch.segments) and (now - ch.last_ok) > 15.0
-            if cache_stale :
+            idle_age =now -ch .last_ok 
+            cache_stale =idle_age >IDLE_TIMEOUT or (not ch .segments and (not ch .bk_playlist )and (not ch .gehua_playlist ))
+            # 空闲重播秒开：停看超过 IDLE_TIMEOUT 但仍在 REPLAY_REUSE_MAX_AGE 内、
+            # 且留有旧 JCE 分片缓冲与已下发播放列表时，不清空、不阻塞等 JCE 重新签名，
+            # 让播放器先用旧列表起播；后台线程随后拉新时移窗口并平滑追加新片。
+            replay_reuse =bool (
+                REPLAY_REUSE_MAX_AGE >0.0 and ch .last_ok >0.0
+                and IDLE_TIMEOUT <idle_age <=REPLAY_REUSE_MAX_AGE 
+                and ch .mode =='jce'and bool (ch .segments )
+                and ch .last_built_playlist and '#EXTM3U'in ch .last_built_playlist 
+            )
+            jce_stale =(not replay_reuse )and ch.mode == 'jce' and bool (ch.segments) and (now - ch.last_ok) > 15.0
+            if cache_stale and not replay_reuse :
                 ch .segments .clear ()
                 ch .order .clear ()
                 ch .seen_keys .clear ()

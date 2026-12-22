@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221v'
+__version__ = '20261221w'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2532,18 +2532,26 @@ JCE_FAST_FALLBACK_WAIT_SEC =1.5
 BACKUP_HEALTH_WINDOW =60.0 
 BACKUP_FAIL_OPEN_THRESHOLD =2  # 单个频道歌华+BK同时失败即记2次，一次试探即熔断
 BACKUP_MAX_STAY_SEC =12.0  # 备线驻留超过该时长且 JCE 冷却已过，主动回切主线路
+BACKUP_DOWN_MEMORY =300.0  # 备线失败后保持熔断判定的时长，避免空闲后首次换台又去试探 403 死路
 _backup_events :deque =deque ()
 _backup_health_lock =threading .Lock ()
+_backup_last_fail_at =0.0 
+_backup_last_ok_at =0.0 
 def _backup_record (ok :bool )->None :
     """记录一次备线(歌华/BK)刷新结果，滚动窗口保留最近 60 秒。"""
+    global _backup_last_fail_at ,_backup_last_ok_at 
     now =time .time ()
     with _backup_health_lock :
+        if ok :
+            _backup_last_ok_at =now 
+        else :
+            _backup_last_fail_at =now 
         _backup_events .append ((now ,bool (ok )))
         cutoff =now -BACKUP_HEALTH_WINDOW 
         while _backup_events and _backup_events [0 ][0 ]<cutoff :
             _backup_events .popleft ()
 def backup_down ()->bool :
-    """备线是否整体不可用：近 60 秒失败≥阈值且几乎无成功，则判定熔断。"""
+    """备线是否整体不可用：近 60 秒失败≥阈值且几乎无成功；或最近一次探测失败且仍在记忆期内。"""
     now =time .time ()
     with _backup_health_lock :
         cutoff =now -BACKUP_HEALTH_WINDOW 
@@ -2551,7 +2559,11 @@ def backup_down ()->bool :
             _backup_events .popleft ()
         fails =sum (1 for _ ,ok in _backup_events if not ok )
         oks =len (_backup_events )-fails 
-        return fails >=BACKUP_FAIL_OPEN_THRESHOLD and fails >=oks *4 
+        if fails >=BACKUP_FAIL_OPEN_THRESHOLD and fails >=oks *4 :
+            return True 
+        # 熔断记忆：最近一次备线探测失败且此后没有成功，记忆期内持续判定不可用。
+        return (_backup_last_fail_at >_backup_last_ok_at 
+                and (now -_backup_last_fail_at )<=BACKUP_DOWN_MEMORY )
 
 def _send_jce_timeshift_once (body :bytes ,ident :dict )->dict :
     CMD =25312 
@@ -2589,6 +2601,8 @@ def jce_timeshift_url (pid ,sid ,start ,end ,stream ='fhd',*,is_foreground :bool
             if err ==35005 :
                 rate_limited =True
         if err !=0 :
+            if err ==35005 :
+                raise JceRateLimited ('JCE 上游限流 errCode=35005')
             raise RuntimeError (m .get (1 ,'errCode=%s'%err ))
         url =m .get (2 ,'')
         if not url :
@@ -3807,6 +3821,9 @@ def refresh_once (ch ,is_foreground :bool =False ):
         ch.last_error = ''
         ch.last_ok = time.time()
     return bool(ok)
+_latest_channel_lock =threading .Lock ()
+_latest_channel_slug =''
+_latest_channel_ts =0.0 
 def refresh_loop (ch ):
     log (f'[{ch .slug }] {defn_label (ch .defn )} 后台拉取启动 [{ch .mode }]',min_interval =10.0 )
     fails =0 
@@ -3817,9 +3834,20 @@ def refresh_loop (ch ):
         # JCE 时移接口按 IP 限流（约 10 秒 1 次）。已切走的频道在无人请求时暂停后台刷新，
         # 避免闲置频道继续占用配额、拖慢当前正在观看频道的刷新与换台。
         # 歌华/BK 备用线路同样在无人观看时暂停，避免空闲频道持续刷 403 抢占全局流控与换台速度。
-        if ch.mode in ('jce', 'gehua', 'bk') and (time .time ()-ch .last_access )>12.0 :
-            time .sleep (2.0 )
-            continue 
+        if ch.mode in ('jce', 'gehua', 'bk'):
+            idle_gap =time .time ()-ch .last_access 
+            if idle_gap >12.0 :
+                time .sleep (2.0 )
+                continue 
+            # 换台提速：别的频道刚被请求（用户已切台）时，旧频道 3 秒内就让出 JCE 签名配额，
+            # 不再等到 12 秒才暂停，避免旧频道抢签把新频道拖慢一个冷却周期。
+            if idle_gap >3.0 :
+                with _latest_channel_lock :
+                    superseded =(ch .slug !=_latest_channel_slug 
+                                and _latest_channel_ts >ch .last_access +0.5 )
+                if superseded :
+                    time .sleep (2.0 )
+                    continue 
         ok =refresh_once (ch ,is_foreground =False )
         if ok :
             build_playlist (ch ,holdback =True )
@@ -3836,8 +3864,12 @@ def refresh_loop (ch ):
         ch.mode = 'jce'
     log (f'[{ch .slug }] 空闲超时，已停止后台拉取',min_interval =10.0 )
 def ensure_channel (ch ):
+    global _latest_channel_slug ,_latest_channel_ts 
     now =time .time ()
     ch .last_access =now 
+    with _latest_channel_lock :
+        _latest_channel_slug =ch .slug 
+        _latest_channel_ts =now 
     wait_only =False 
     with ch .lock :
         if ch ._starting :

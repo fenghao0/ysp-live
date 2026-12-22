@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221x'
+__version__ = '20261221y'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -3538,6 +3538,11 @@ def jce_fetch (ch ,is_foreground :bool =False ):
                     ch .jce_url_hard_expire =0.0
             continue
         if last_err :
+            # 刚签到的地址若拉列表瞬时失败(空列表/CDN抖动)，用同一签名地址再试一次，
+            # 不额外消耗 JCE 限流配额；仍失败再抛错。
+            if attempt ==0 :
+                time .sleep (0.3 )
+                continue
             raise last_err
     raise RuntimeError ('jce playlist fetch failed')
 def defn_label (defn ):
@@ -3659,7 +3664,8 @@ def _try_recover_jce (ch ,is_foreground :bool =False )->bool :
         ok =jce_refresh (ch ,is_foreground =is_foreground )
     except JceClientDisconnected :
         return False 
-    except Exception :
+    except Exception as e :
+        ch .last_error =('JCE: %s: %s'%(type (e ).__name__ ,str (e )))[:120 ]
         return False 
     if ok :
         ch .mode ='jce'

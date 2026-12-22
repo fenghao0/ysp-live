@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221s'
+__version__ = '20261221t'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2530,7 +2530,7 @@ JCE_FAST_FALLBACK_WAIT_SEC =1.5
 # 备线(歌华/BK)整体健康度：上游大面积 403 时熔断，避免换台切到死路备线反复重试。
 # 熔断只影响前台换台决策；后台仍按原逻辑尝试备线，一旦成功即自动解除熔断。
 BACKUP_HEALTH_WINDOW =60.0 
-BACKUP_FAIL_OPEN_THRESHOLD =5 
+BACKUP_FAIL_OPEN_THRESHOLD =2  # 单个频道歌华+BK同时失败即记2次，一次试探即熔断
 BACKUP_MAX_STAY_SEC =12.0  # 备线驻留超过该时长且 JCE 冷却已过，主动回切主线路
 _backup_events :deque =deque ()
 _backup_health_lock =threading .Lock ()

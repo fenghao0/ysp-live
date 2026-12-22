@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221w'
+__version__ = '20261221x'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -3669,17 +3669,16 @@ def _try_recover_jce (ch ,is_foreground :bool =False )->bool :
 def _fallback_after_jce (ch ,jce_error ,is_foreground ):
     # 线路优先级：JCE（主）→ 歌华（卫视备用）→ BK（最后兜底）。
     # BK 对多数卫视返回 403 且重试耗时长，所以歌华可用时先切歌华，歌华也失败再回退 BK。
-    # 备线整体熔断时：JCE 只是短暂限流冷却就不切 403 死路，前台耐心等冷却一次拿主线路，
-    # 换台更快更稳（切备线要反复重试 403 再等回切，往往卡几十秒到几分钟）。
-    if (JCE_RECOVER_ENABLED and backup_down ()
-            and isinstance (jce_error ,JceRateLimited )):
+    # JCE 限流(闸门冷却或上游 35005)只是短暂等待：不切 403 死路，耐心等冷却一次直取主线路，
+    # 换台更快更稳（切备线要反复重试 403 再等回切，往往卡几十秒甚至 503）。
+    if (JCE_RECOVER_ENABLED and isinstance (jce_error ,JceRateLimited )):
         cd_rem =global_jce_gate .cooldown_remaining ()
         if cd_rem <=JCE_RECOVER_WAIT_MAX :
             if cd_rem >0 :
                 time .sleep (cd_rem +0.2 )
             if _try_recover_jce (ch ,is_foreground =is_foreground ):
                 ch .entered_backup_at =0.0 
-                log (f'[{ch.slug}] 备线整体不可用，已等待 JCE 冷却直取主线路',min_interval =15.0 )
+                log (f'[{ch.slug}] JCE 限流冷却结束，已直取主线路',min_interval =15.0 )
                 return True 
         return False 
     ch .entered_backup_at =time .time ()

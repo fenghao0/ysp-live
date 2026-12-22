@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221r'
+__version__ = '20261221s'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2527,6 +2527,31 @@ class JceRateLimited (RuntimeError ):
 
 # 前台首次拉流时 JCE 限流冷却超过该秒数则不再排队等待，直接切歌华备用线路
 JCE_FAST_FALLBACK_WAIT_SEC =1.5 
+# 备线(歌华/BK)整体健康度：上游大面积 403 时熔断，避免换台切到死路备线反复重试。
+# 熔断只影响前台换台决策；后台仍按原逻辑尝试备线，一旦成功即自动解除熔断。
+BACKUP_HEALTH_WINDOW =60.0 
+BACKUP_FAIL_OPEN_THRESHOLD =5 
+BACKUP_MAX_STAY_SEC =12.0  # 备线驻留超过该时长且 JCE 冷却已过，主动回切主线路
+_backup_events :deque =deque ()
+_backup_health_lock =threading .Lock ()
+def _backup_record (ok :bool )->None :
+    """记录一次备线(歌华/BK)刷新结果，滚动窗口保留最近 60 秒。"""
+    now =time .time ()
+    with _backup_health_lock :
+        _backup_events .append ((now ,bool (ok )))
+        cutoff =now -BACKUP_HEALTH_WINDOW 
+        while _backup_events and _backup_events [0 ][0 ]<cutoff :
+            _backup_events .popleft ()
+def backup_down ()->bool :
+    """备线是否整体不可用：近 60 秒失败≥阈值且几乎无成功，则判定熔断。"""
+    now =time .time ()
+    with _backup_health_lock :
+        cutoff =now -BACKUP_HEALTH_WINDOW 
+        while _backup_events and _backup_events [0 ][0 ]<cutoff :
+            _backup_events .popleft ()
+        fails =sum (1 for _ ,ok in _backup_events if not ok )
+        oks =len (_backup_events )-fails 
+        return fails >=BACKUP_FAIL_OPEN_THRESHOLD and fails >=oks *4 
 
 def _send_jce_timeshift_once (body :bytes ,ident :dict )->dict :
     CMD =25312 
@@ -3356,6 +3381,7 @@ class Channel :
         self .gehua_playlist =''
         self .jce_fail_count =0 
         self .backup_fail_count =0  # 备用线路(歌华/BK)连续失败次数，用于触发回切 JCE 主线路
+        self .entered_backup_at =0.0  # 最近一次切入备线(歌华/BK)的时间戳，用于驻留超时主动回切 JCE
         self .req_host =''
         self .req_proto ='http'
         self ._starting =False 
@@ -3438,8 +3464,10 @@ def jce_fetch (ch ,is_foreground :bool =False ):
         else :
             # 卫视频道有歌华备用线路时：前台拉流若 JCE 正处于限流冷却（换台连续触发约 10 秒 1 次），
             # 不再排队干等，直接抛出 JceRateLimited 让上层切到歌华，避免首次点击白屏 9~10 秒。
+            # 但如果备线(歌华/BK)已整体熔断(上游大面积403)，切过去是死路且回切耗时长，
+            # 改为前台耐心等 JCE 冷却一次拿主线路，换台反而更快更稳。
             if (is_foreground and attempt ==0 and _gehuaws is not None
-                    and _gehuaws .has_channel (ch .slug )):
+                    and _gehuaws .has_channel (ch .slug ) and not backup_down ()):
                 cd_rem =global_jce_gate .cooldown_remaining ()
                 if cd_rem >JCE_FAST_FALLBACK_WAIT_SEC :
                     raise JceRateLimited ('JCE 限流冷却剩余 %.1fs' % cd_rem )
@@ -3560,7 +3588,7 @@ def bk_refresh (ch ):
         for u in list (ch .bk_urls ):
             try :
                 pl =fetch_abs_playlist (u )
-                if '#EXTM3U'not in pl :
+                if '#EXTM3U'not in pl or '#EXTINF:'not in pl :
                     continue 
                 with ch .lock :
                     ch .bk_playlist =pl 
@@ -3620,27 +3648,49 @@ def _try_recover_jce (ch ,is_foreground :bool =False )->bool :
 def _fallback_after_jce (ch ,jce_error ,is_foreground ):
     # 线路优先级：JCE（主）→ 歌华（卫视备用）→ BK（最后兜底）。
     # BK 对多数卫视返回 403 且重试耗时长，所以歌华可用时先切歌华，歌华也失败再回退 BK。
+    # 备线整体熔断时：JCE 只是短暂限流冷却就不切 403 死路，前台耐心等冷却一次拿主线路，
+    # 换台更快更稳（切备线要反复重试 403 再等回切，往往卡几十秒到几分钟）。
+    if (JCE_RECOVER_ENABLED and backup_down ()
+            and isinstance (jce_error ,JceRateLimited )):
+        cd_rem =global_jce_gate .cooldown_remaining ()
+        if cd_rem <=JCE_RECOVER_WAIT_MAX :
+            if cd_rem >0 :
+                time .sleep (cd_rem +0.2 )
+            if _try_recover_jce (ch ,is_foreground =is_foreground ):
+                ch .entered_backup_at =0.0 
+                log (f'[{ch.slug}] 备线整体不可用，已等待 JCE 冷却直取主线路',min_interval =15.0 )
+                return True 
+        return False 
+    ch .entered_backup_at =time .time ()
     if _has_gehua (ch ):
         ch .mode = 'gehua'
         log (f'[{ch.slug}] JCE 异常/限流，切换歌华备用线路: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
         try :
-            return gehua_refresh (ch )
+            ok =gehua_refresh (ch )
+            _backup_record (ok )
+            return ok 
         except JceClientDisconnected :
             return False 
         except Exception as gh_error :
             log (f'[{ch.slug}] 歌华备用线路不可用，回退 BK: {type(gh_error).__name__}: {str(gh_error)[:80]}', min_interval=10.0)
             try :
                 ch .mode = 'bk'
-                return bk_refresh (ch )
+                ok =bk_refresh (ch )
+                _backup_record (ok )
+                return ok 
             except Exception as bk_error :
+                _backup_record (False )
                 ch .last_error = ('JCE: %s; Gehua: %s; BK: %s' % (jce_error ,gh_error ,bk_error ))[:160]
                 ch .mode = 'gehua'
                 return False 
     ch .mode = 'bk'
     log (f'[{ch.slug}] JCE 异常/限流，自动切换 bkliveinfo: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
     try :
-        return bk_refresh (ch )
+        ok =bk_refresh (ch )
+        _backup_record (ok )
+        return ok 
     except Exception as bk_error :
+        _backup_record (False )
         ch .last_error = ('JCE: %s; BK: %s' % (jce_error ,bk_error ))[:120]
         return False 
 def refresh_once (ch ,is_foreground :bool =False ):
@@ -3649,6 +3699,22 @@ def refresh_once (ch ,is_foreground :bool =False ):
     if ch.mode in ('bk', 'gehua'):
         # 备用线路（歌华/BK）持续失败时，若 JCE 冷却已过则回切主线路，
         # 避免一次短暂 JCE 限流导致频道永久卡在 403 备线上（JCE 早已恢复却回不去）。
+        # 另外：即便备线刷新「表面成功」（如 BK m3u8 偶尔返回 200 但分片实际 403），
+        # 只要驻留备线超过 BACKUP_MAX_STAY_SEC 且 JCE 冷却已过，也主动回切主线路，
+        # 解决「backup_fail_count 被表面成功清零、回切永不触发」的卡死。
+        cd_rem0 =global_jce_gate .cooldown_remaining ()
+        stay_sec =time .time ()-getattr (ch ,'entered_backup_at',0.0 )
+        if (JCE_RECOVER_ENABLED and cd_rem0 <=0.0
+                and stay_sec >=BACKUP_MAX_STAY_SEC
+                and ch .slug not in FORCE_BK ):
+            # 无论回切成功与否都重置驻留计时：失败时避免每轮都撞 JCE 闸门，
+            # 至少间隔 BACKUP_MAX_STAY_SEC 再试一次。
+            ch .entered_backup_at =time .time ()
+            if _try_recover_jce (ch ,is_foreground =is_foreground ):
+                ch .entered_backup_at =0.0 
+                ch .last_error ='' 
+                ch .last_ok =time .time ()
+                return True 
         backup_ok = False
         first_error = None
         if ch.mode == 'bk':
@@ -3688,6 +3754,7 @@ def refresh_once (ch ,is_foreground :bool =False ):
                         log(f'[{ch.slug}] 歌华暂不可用，已回退 BK 线路', min_interval=15.0)
                 except Exception as bk_error:
                     ch.last_error = ('Gehua: %s; BK: %s' % (gh_error, bk_error))[:120]
+        _backup_record (backup_ok )
         if backup_ok:
             ch.backup_fail_count = 0
             ok = True
@@ -3741,15 +3808,20 @@ def refresh_loop (ch ):
     while time .time ()-ch .last_access <IDLE_TIMEOUT :
         # JCE 时移接口按 IP 限流（约 10 秒 1 次）。已切走的频道在无人请求时暂停后台刷新，
         # 避免闲置频道继续占用配额、拖慢当前正在观看频道的刷新与换台。
-        # 歌华备用线路同样在无人观看时暂停，避免空闲频道持续占用上游与中转带宽。
-        if ch.mode in ('jce', 'gehua') and (time .time ()-ch .last_access )>12.0 :
+        # 歌华/BK 备用线路同样在无人观看时暂停，避免空闲频道持续刷 403 抢占全局流控与换台速度。
+        if ch.mode in ('jce', 'gehua', 'bk') and (time .time ()-ch .last_access )>12.0 :
             time .sleep (2.0 )
             continue 
         ok =refresh_once (ch ,is_foreground =False )
         if ok :
             build_playlist (ch ,holdback =True )
         fails =0 if ok else fails +1 
-        time .sleep (REFRESH_INTERVAL if fails <3 else 30 )
+        # 备线熔断时保持短轮询，避免 30s 退避拖慢驻留超时回切 JCE；
+        # 主线路正常时仍按原退避策略，避免无谓重试。
+        if fails >=3 and not (ch .mode in ('bk','gehua')and backup_down ()):
+            time .sleep (30 )
+        else :
+            time .sleep (REFRESH_INTERVAL )
     # 本次观看会话结束：若当前停留在歌华/BK 备用线路，重置回 JCE，
     # 下次重新进入该频道时仍优先尝试主线路 JCE。
     if ch.mode == 'gehua' or (ch.mode == 'bk' and ch.slug not in FORCE_BK):

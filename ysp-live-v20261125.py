@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221y'
+__version__ = '20261221z'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -3678,8 +3678,12 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
     # JCE 限流(闸门冷却或上游 35005)只是短暂等待：不切 403 死路，耐心等冷却一次直取主线路，
     # 换台更快更稳（切备线要反复重试 403 再等回切，往往卡几十秒甚至 503）。
     if (JCE_RECOVER_ENABLED and isinstance (jce_error ,JceRateLimited )):
-        cd_rem =global_jce_gate .cooldown_remaining ()
-        if cd_rem <=JCE_RECOVER_WAIT_MAX :
+        # 最多等两轮冷却：若等待期间配额被其他频道/请求抢占，再等一轮直取主线路，
+        # 避免前台冷频道在竞争下直接 503。
+        for _ in range (2 ):
+            cd_rem =global_jce_gate .cooldown_remaining ()
+            if cd_rem >JCE_RECOVER_WAIT_MAX :
+                break 
             if cd_rem >0 :
                 time .sleep (cd_rem +0.2 )
             if _try_recover_jce (ch ,is_foreground =is_foreground ):
@@ -3912,11 +3916,11 @@ def ensure_channel (ch ):
             else :
                 return 
     if wait_only :
-        coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =15.0 )
+        coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =25.0 )
         return 
     try :
         if need_fetch :
-            coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =15.0 )
+            coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =25.0 )
         elif jce_stale :
             # 已有旧分片可播：最多等 3 秒拿新窗口，拿不到就先用旧分片起播，后台继续刷新补齐。
             coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =3.0 )

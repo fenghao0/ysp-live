@@ -1,6 +1,6 @@
 services:
   ysp-live:
-    image: ysp-live:20261221y-TMXK
+    image: ysp-live:20261221z-TMXK
     build:
       context: .
       dockerfile: Dockerfile

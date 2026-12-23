@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261223a'
+__version__ = '20261224a'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2533,6 +2533,11 @@ BACKUP_HEALTH_WINDOW =60.0
 BACKUP_FAIL_OPEN_THRESHOLD =2  # 单个频道歌华+BK同时失败即记2次，一次试探即熔断
 BACKUP_MAX_STAY_SEC =12.0  # 备线驻留超过该时长且 JCE 冷却已过，主动回切主线路
 BACKUP_DOWN_MEMORY =300.0  # 备线失败后保持熔断判定的时长，避免空闲后首次换台又去试探 403 死路
+# 卫视主线路白名单：默认仅河北卫视(hebws)优先走中国视听歌华，其余卫视保持 JCE 主线路（歌华仍为备线）。
+# 环境变量 YSP_WS_GEHUA_SLUGS 可覆盖：逗号分隔 slug（如 hebws,zjws），填 all 表示全部有歌华源的卫视。
+_WS_GEHUA_PRIMARY_RAW =os .environ .get ('YSP_WS_GEHUA_SLUGS','hebws').strip ().lower ()
+WS_GEHUA_PRIMARY_ALL =_WS_GEHUA_PRIMARY_RAW in ('all','*')
+WS_GEHUA_PRIMARY_SLUGS ={s .strip ()for s in _WS_GEHUA_PRIMARY_RAW .split (',')if s .strip ()}
 _backup_events :deque =deque ()
 _backup_health_lock =threading .Lock ()
 _backup_last_fail_at =0.0 
@@ -3388,7 +3393,9 @@ class Channel :
         self .thread =None 
         self .last_error =''
         self .last_ok =0.0 
-        self .mode ='jce'
+        self .mode =('gehua' if (_gehuaws is not None and _gehuaws .has_channel (slug )
+                                 and (WS_GEHUA_PRIMARY_ALL or slug in WS_GEHUA_PRIMARY_SLUGS ))else 'jce')
+        self .gehua_retry_at =0.0  # 歌华主线路失败回退 JCE 后，到点再试歌华
         self .last_pdt =''
         self .jce_m3u8_url =''
         self .jce_url_soft_expire =0.0 
@@ -3657,6 +3664,68 @@ def gehua_refresh (ch ):
         ch .gehua_playlist =pl 
         ch .last_error =''
     return True 
+def _gehua_primary (ch ):
+    return bool (_has_gehua (ch )and (WS_GEHUA_PRIMARY_ALL or ch .slug in WS_GEHUA_PRIMARY_SLUGS ))
+def _default_mode (ch ):
+    return 'gehua' if _gehua_primary (ch )else 'jce'
+def _gehua_primary_refresh (ch ,is_foreground ):
+    """白名单内的卫视主线路走中国视听歌华。返回 True/False 表示已处理，None 表示走原有 JCE/BK 逻辑。"""
+    if ch .mode =='gehua':
+        try :
+            ok =gehua_refresh (ch )
+            if ok :
+                ch .backup_fail_count =0 
+                ch .last_error =''
+                ch .last_ok =time .time ()
+                return True 
+        except JceClientDisconnected :
+            return False 
+        except Exception as gh_error :
+            ch .gehua_retry_at =time .time ()+60.0 
+            log (f'[{ch .slug}] 歌华主线路失败，回退 JCE: {type(gh_error).__name__}: {str(gh_error)[:80]}',min_interval=10.0 )
+            try :
+                ok =jce_refresh (ch ,is_foreground =is_foreground )
+            except JceClientDisconnected :
+                return False 
+            except Exception as jce_error :
+                try :
+                    ch .mode ='bk'
+                    ok =bk_refresh (ch )
+                except Exception as bk_error :
+                    ch .last_error =('Gehua: %s; JCE: %s; BK: %s'%(gh_error ,jce_error ,bk_error ))[:160 ]
+                    ch .mode ='gehua'
+                    return False 
+                if ok :
+                    ch .backup_fail_count =0 
+                    ch .last_error =''
+                    ch .last_ok =time .time ()
+                    log (f'[{ch .slug}] 歌华/JCE 暂不可用，已回退 BK 线路',min_interval=10.0 )
+                    return True 
+                return False 
+            ch .mode ='jce'
+            ch .entered_backup_at =time .time ()
+            ch .backup_fail_count =0 
+            ch .last_error =''
+            ch .last_ok =time .time ()
+            log (f'[{ch .slug}] 歌华主线路失败，已临时回退 JCE 线路',min_interval=10.0 )
+            return True 
+        return False 
+    if ch .mode in ('jce','bk')and time .time ()>=getattr (ch ,'gehua_retry_at',0.0 ):
+        try :
+            ok =gehua_refresh (ch )
+            if ok :
+                ch .mode ='gehua'
+                ch .entered_backup_at =0.0 
+                ch .backup_fail_count =0 
+                ch .last_error =''
+                ch .last_ok =time .time ()
+                log (f'[{ch .slug}] 已切回歌华主线路',min_interval=15.0 )
+                return True 
+        except JceClientDisconnected :
+            return False 
+        except Exception :
+            ch .gehua_retry_at =time .time ()+60.0 
+    return None 
 JCE_RECOVER_ENABLED =os .environ .get ('YSP_JCE_RECOVER','1').lower ()not in ('0','false','no')
 JCE_RECOVER_WAIT_MAX =12.0  # JCE 冷却剩余不超过此值时，等待其结束后回切主线路
 def _try_recover_jce (ch ,is_foreground :bool =False )->bool :
@@ -3728,6 +3797,10 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
 def refresh_once (ch ,is_foreground :bool =False ):
     # 三条线路按优先级兜底：JCE（主）→ 歌华（卫视备用）→ BK（最后兜底）。
     # 歌华未覆盖的频道（央视、CETV-1、国学频道等）保持 JCE ↔ BK 双向兜底。
+    if _gehua_primary (ch ):
+        _handled =_gehua_primary_refresh (ch ,is_foreground )
+        if _handled is not None :
+            return _handled 
     if ch.mode in ('bk', 'gehua'):
         # 备用线路（歌华/BK）持续失败时，若 JCE 冷却已过则回切主线路，
         # 避免一次短暂 JCE 限流导致频道永久卡在 403 备线上（JCE 早已恢复却回不去）。
@@ -3871,7 +3944,8 @@ def refresh_loop (ch ):
     # 本次观看会话结束：若当前停留在歌华/BK 备用线路，重置回 JCE，
     # 下次重新进入该频道时仍优先尝试主线路 JCE。
     if ch.mode == 'gehua' or (ch.mode == 'bk' and ch.slug not in FORCE_BK):
-        ch.mode = 'jce'
+        ch.mode = _default_mode(ch)
+        ch.gehua_retry_at = 0.0
     log (f'[{ch .slug }] 空闲超时，已停止后台拉取',min_interval =10.0 )
 def ensure_channel (ch ):
     global _latest_channel_slug ,_latest_channel_ts 
@@ -3906,9 +3980,10 @@ def ensure_channel (ch ):
                 ch .bk_playlist =''
                 ch .gehua_playlist =''
                 ch .jce_fail_count =0
-                # 空闲超时后的新会话重新从 JCE 主线路开始（FORCE_BK 强制 BK 的频道保持不变）
+                # 空闲超时后的新会话重新从主线路开始（FORCE_BK 强制 BK 的频道保持不变）
                 if ch .mode == 'gehua' or (ch .mode == 'bk' and ch .slug not in FORCE_BK ):
-                    ch .mode = 'jce'
+                    ch .mode = _default_mode(ch)
+                    ch .gehua_retry_at = 0.0
                 need_fetch =True 
             else :
                 need_fetch =False 
@@ -4958,6 +5033,11 @@ def main ():
         log (f'超高清分组: 已启用 (随 /all.m3u 输出在卫视之后, 央视 4K/8K 3 路 + 卫视 4K {len (_zgst4k .channel_list ())} 路 + 同频道多线路 {len (_zgst4k .alt_channel_list ())} 条, ?group=超高清 可单独订阅)')
     if _gehuaws :
         log (f'卫视备用线路: 歌华已启用 (覆盖 {len (_gehuaws .CHANNELS )} 路卫视, 线路优先级 JCE 主线路 → 歌华备用 → BK 兜底; JCE 限流/失败自动切歌华)')
+        if WS_GEHUA_PRIMARY_ALL :
+            log ('卫视主线路覆盖: 全部有歌华源的卫视优先歌华(中国视听)，失败回退 JCE → BK')
+        elif WS_GEHUA_PRIMARY_SLUGS :
+            _names =[f"{s}({_gehuaws .CHANNELS [s ][0]})" if s in _gehuaws .CHANNELS else s for s in sorted (WS_GEHUA_PRIMARY_SLUGS )]
+            log ('卫视主线路覆盖: %s 优先歌华(中国视听)，其余卫视保持 JCE 主线路'%', '.join (_names ))
     log (f'全频道订阅:   http://localhost:{args .port }/all.m3u')
     log (f'系统健康度:   http://localhost:{args .port }/health')
     log (f'实时诊断日志: http://localhost:{args .port }/diag')

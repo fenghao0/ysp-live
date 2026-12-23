@@ -46,11 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-try :
-    from providers import multicast as _mc 
-except Exception :
-    _mc =None 
-__version__ = '20261224b'
+__version__ = '20261224a'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2967,32 +2963,6 @@ def zgst4k_m3u_lines (proto :str ,host :str )->list [str ]:
     return out 
 
 
-def multicast_m3u_lines (proto :str ,host :str ,group_filter =None )->list [str ]:
-    """组播分组（超高清之后）：仅央视+卫视，每频道输出一条按本机运营商/省份自动筛选的直连地址，复用台标与 EPG，不带回看。"""
-    if not _mc :
-        return []
-    try :
-        if not _mc .enabled ():
-            return []
-        group_name =_mc .GROUP_NAME 
-        if group_filter and group_filter not in group_name :
-            return []
-        out =[]
-        for ch_meta in global_channel_dir .unique_channels ():
-            pick =_mc .best (ch_meta ['slug'],ch_meta ['name'])
-            if not pick :
-                continue 
-            logo =ch_meta ['logo']
-            if logo .startswith ('/'):
-                logo =f'{proto }://{host }{logo }'
-            attrs =f' tvg-id="{ch_meta ["tvg_id"]}" tvg-name="{ch_meta ["name"]}" tvg-logo="{logo }" group-title="{group_name }"'
-            out .append (f'#EXTINF:-1{attrs },{ch_meta ["name"]}')
-            out .append (pick ['url'])
-        return out 
-    except Exception :
-        return []
-
-
 def build_m3u_header (proto :str ,host :str ,with_hsj_epg :bool =False )->str :
     url_tvg ='https://epg.zsdc.eu.org/t.xml.gz,https://epg.pw/xmltv/epg_CN.xml.gz'
     x_tvg ='https://epg.zsdc.eu.org/t.xml.gz'
@@ -4298,8 +4268,7 @@ class Handler (BaseHTTPRequestHandler ):
             "huashijie":(_hsj .status ()if _hsj else {"provider":"huashijie","enabled":False}),
             "zgst4k":(_zgst4k .status ()if _zgst4k else {"provider":"zgst4k","channels":0}),
             "gehua":(_gehuaws .status ()if _gehuaws else {"provider":"gehua","channels":0}),
-            "multicast":(_mc .status ()if _mc else {"provider":"multicast","enabled":False}),
-            "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts"]
+            "routes":["/","/all.m3u","/overseas.m3u","/diag","/health","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts"]
             }
             self ._send (200 ,json .dumps (health_data ,ensure_ascii =False ,indent =2 ),'application/json; charset=utf-8',head_only =head_only )
             return 
@@ -4339,31 +4308,9 @@ class Handler (BaseHTTPRequestHandler ):
                 lines .append (f'{proto }://{host }/{slug }.m3u8')
             if not only_4k and (not target_group or target_group in '超高清'):
                 lines .extend (zgst4k_m3u_lines (proto ,host ))
-            if not only_4k and (not target_group or target_group in '组播'):
-                lines .extend (multicast_m3u_lines (proto ,host ,target_group ))
             if include_hsj :
                 lines .extend (huashijie_m3u_lines (proto ,host ,target_group ))
             self ._send (200 ,'\n'.join (lines )+'\n','application/vnd.apple.mpegurl',head_only =head_only )
-            return 
-        if path =='/mc.m3u':
-            if not _mc or not _mc .enabled ():
-                self ._send (404 ,'组播分组未启用（YSP_MC_ENABLED=0 或组播模块不可用）\n',head_only =head_only )
-                return 
-            host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
-            raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
-            proto =raw_proto if raw_proto in ('http','https')else 'http'
-            mc_lines =multicast_m3u_lines (proto ,host )
-            if not mc_lines :
-                self ._send (404 ,'组播分组暂不可用（本机地区识别失败或组播清单未就绪）\n',head_only =head_only )
-                return 
-            mc_out =[
-            build_m3u_header (proto ,host ,False ),
-            '#EXT-X-APTV-PREVIEW: FALSE',
-            '#EXT-X-APTV-LATENCY: FALSE',
-            '#EXT-X-APTV-LOGO: FALSE'
-            ]
-            mc_out .extend (mc_lines )
-            self ._send (200 ,'\n'.join (mc_out )+'\n','application/vnd.apple.mpegurl',head_only =head_only )
             return 
         if path =='/overseas.m3u':
             if not _hsj or not _hsj .enabled ():
@@ -4415,15 +4362,6 @@ class Handler (BaseHTTPRequestHandler ):
             if _gehuaws :
                 _gh_st =_gehuaws .status ()
                 info .append (f"卫视歌华备用线路: 覆盖 {_gh_st ['channels']} 路卫视 (JCE→歌华→BK), 地址缓存 {_gh_st ['url_cached']} 路, 近 2 分钟成功 {_gh_st ['recent_ok']} 路/失败 {_gh_st ['recent_err']} 路, 分片缓存 {_gh_st ['seg_cache_mb']}MB, 错误={_gh_st ['last_error'] or '无'}")
-            if _mc :
-                try :
-                    _mc_st =_mc .status ()
-                    _mc_reg =_mc_st .get ('region')or {}
-                    _mc_loc =f"{_mc_reg.get ('province','?')}{_mc_reg.get ('isp','')}"if _mc_reg else '未识别'
-                    _mc_age =_mc_st .get ('updated_age')
-                    info .append (f"组播分组: {'已启用'if _mc_st .get ('ready')else '未就绪'}, 识别地区={_mc_loc}({_mc_reg.get ('source','-')}), 清单频道 {_mc_st .get ('channels',0)} 个/线路 {_mc_st .get ('lines',0)} 条, 更新于 {str (_mc_age )+'s 前'if _mc_age is not None else '未知'}, 错误={_mc_st .get ('last_error')or '无'}")
-                except Exception :
-                    pass 
             info .append (f"分片内存缓存: 条目={c_stats ['count']}, 占用={c_stats ['size_mb']}MB, 命中率={c_stats ['hit_rate']} (命中:{c_stats ['hits']}/未中:{c_stats ['misses']})")
             info .append ('--- 频道状态列表 ---')
             for ch_meta in global_channel_dir .unique_channels ():
@@ -5044,11 +4982,6 @@ def main ():
             _hsj .set_cache_dir (os .path .join (data_dir ,'hsj-cache'))
         except Exception :
             pass 
-    if _mc :
-        try :
-            _mc .start (data_dir )
-        except Exception :
-            pass 
     _ ,jce_from_disk =init_jce_identity (data_dir )
     log (f"[系统] JCE 1080p 身份就绪: iOS 50001 ({'已加载持久化状态'if jce_from_disk else '已生成新设备状态'}, 窗口复用 14m)")
     global active_backend_channels 
@@ -5105,11 +5038,6 @@ def main ():
         elif WS_GEHUA_PRIMARY_SLUGS :
             _names =[f"{s}({_gehuaws .CHANNELS [s ][0]})" if s in _gehuaws .CHANNELS else s for s in sorted (WS_GEHUA_PRIMARY_SLUGS )]
             log ('卫视主线路覆盖: %s 优先歌华(中国视听)，其余卫视保持 JCE 主线路'%', '.join (_names ))
-    if _mc :
-        if _mc .enabled ():
-            log ('组播分组: 已启用 (自动识别本机国内IP归属省份+运营商, 央视+卫视每频道一条最佳直连组播地址, 随 /all.m3u 在超高清之后输出, 独立订阅 /mc.m3u, YSP_MC_REGION 可覆盖)')
-        else :
-            log ('组播分组: 已关闭 (YSP_MC_ENABLED=0)')
     log (f'全频道订阅:   http://localhost:{args .port }/all.m3u')
     log (f'系统健康度:   http://localhost:{args .port }/health')
     log (f'实时诊断日志: http://localhost:{args .port }/diag')

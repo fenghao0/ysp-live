@@ -1,6 +1,6 @@
 services:
   ysp-live:
-    image: ysp-live:20261224a-TMXK
+    image: ysp-live:20261224b-TMXK
     build:
       context: .
       dockerfile: Dockerfile
@@ -28,6 +28,10 @@ services:
       - YSP_HSJ_RELAY=${YSP_HSJ_RELAY:-overseas}
       # 海外分组中转使用的 HTTP 代理（如 http://192.168.1.2:7890），留空直连
       - YSP_HSJ_PROXY=${YSP_HSJ_PROXY:-}
+      # 组播分组：默认自动识别本机国内 IP 归属省份+运营商；如需手动指定填如 河北联通（留空自动识别）
+      - YSP_MC_REGION=${YSP_MC_REGION:-}
+      # 组播分组开关：1 启用（默认），0 关闭（不输出组播分组）
+      - YSP_MC_ENABLED=${YSP_MC_ENABLED:-1}
     logging:
       driver: "json-file"
       options:

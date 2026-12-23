@@ -243,24 +243,59 @@ CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'huashiji
 # ---- CCSH/IPTV 台标与节目单 ----
 CCSH_INDEX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ccsh_index.json')
 T2S_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 't2s_map.json')
+# wanglindl/TVlogo 中文名 -> 台标文件名索引（港澳台/卫视等）；tv-logo/tv-logos 英文名 -> 国家目录索引
+TVLOGO_INDEX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tvlogo_index.json')
+TVLOGOS_INDEX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tvlogos_index.json')
+DEFAULT_LOGO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tmxk_logo.png')
 CCSH_MIRRORS = (
     'https://cdn.jsdelivr.net/gh/CCSH/IPTV@main/',
     'https://fastly.jsdelivr.net/gh/CCSH/IPTV@main/',
     'https://gcore.jsdelivr.net/gh/CCSH/IPTV@main/',
     'https://raw.githubusercontent.com/CCSH/IPTV/main/',
 )
+TVLOGO_MIRRORS = (
+    'https://cdn.jsdelivr.net/gh/wanglindl/TVlogo@main/img/',
+    'https://fastly.jsdelivr.net/gh/wanglindl/TVlogo@main/img/',
+)
+TVLOGOS_MIRRORS = (
+    'https://cdn.jsdelivr.net/gh/tv-logo/tv-logos@main/countries/',
+    'https://fastly.jsdelivr.net/gh/tv-logo/tv-logos@main/countries/',
+)
+# 地区分组 -> tv-logos 可选国家目录（避免同名台标跨区误用）
+TVLOGOS_GROUP_DIRS = {
+    '香港': {'hong-kong'},
+    '澳门': {'hong-kong'},
+    '台湾': {'hong-kong', 'world-asia'},
+    '日本': {'world-asia'},
+    '韩国': {'world-asia'},
+    '美国': {'united-states', 'international', 'world-asia'},
+    '英国': {'united-kingdom'},
+    '东南亚': {'philippines', 'indonesia', 'malaysia', 'singapore', 'world-asia'},
+    '欧洲': {'turkey', 'italy', 'germany', 'france', 'spain', 'poland', 'russia', 'netherlands',
+             'portugal', 'greece', 'romania', 'ukraine', 'czech-republic', 'hungary', 'austria',
+             'switzerland', 'nordic', 'belgium', 'ireland', 'bulgaria', 'croatia', 'serbia',
+             'slovakia', 'slovenia', 'lithuania', 'albania', 'azerbaijan', 'malta', 'luxembourg',
+             'world-europe'},
+    '拉美': {'mexico', 'brazil', 'argentina', 'chile', 'costa-rica', 'caribbean', 'world-latin-america'},
+    '综合': {'united-states', 'united-kingdom', 'canada', 'australia', 'new-zealand', 'south-africa',
+             'india', 'singapore', 'united-arab-emirates', 'israel', 'international', 'world-asia',
+             'world-europe', 'world-latin-america', 'world-middle-east', 'world-africa', 'hong-kong',
+             'philippines', 'indonesia', 'malaysia', 'turkey', 'italy', 'germany', 'france', 'spain',
+             'poland', 'russia', 'mexico', 'brazil', 'argentina'},
+}
 LOGO_TIMEOUT = 6.0
 LOGO_MAX_BYTES = 4 * 1024 * 1024
 LOGO_MEM_MAX_BYTES = 32 * 1024 * 1024
 LOGO_FAIL_TTL = 6 * 3600.0     # 台标 404 后冷静期，避免反复回源
-EPG_TIMEOUT = 20.0
+EPG_TIMEOUT = 30.0
 EPG_MAX_BYTES = 16 * 1024 * 1024
-EPG_GZ_MAX_BYTES = 10 * 1024 * 1024
+EPG_GZ_MAX_BYTES = 32 * 1024 * 1024
 EPG_TTL = 6 * 3600.0          # 节目单 6 小时刷新一次，降低小设备负担
 EPG_RETRY_COOLDOWN = 300.0
 EPG_WINDOW_PAST = 2 * 3600.0
 EPG_WINDOW_FUTURE = 24 * 3600.0
 # (源标识, 地址, 优先级)：数字越小越优先；ccsh 地址为空表示走 CCSH_MIRRORS
+# epg.pw 按地区拆分源（全量包近 60MB gz 过重）；112114 为国内/港澳补充源
 EPG_SOURCES = (
     ('hk', 'https://epg.pw/xmltv/epg_HK.xml.gz', 0),
     ('tw', 'https://epg.pw/xmltv/epg_TW.xml.gz', 1),
@@ -269,8 +304,51 @@ EPG_SOURCES = (
     ('sg', 'https://epg.pw/xmltv/epg_SG.xml.gz', 4),
     ('my', 'https://epg.pw/xmltv/epg_MY.xml.gz', 5),
     ('jp', 'https://epg.pw/xmltv/epg_JP.xml.gz', 6),
+    ('us', 'https://epg.pw/xmltv/epg_US.xml.gz', 7),
+    ('gb', 'https://epg.pw/xmltv/epg_GB.xml.gz', 8),
+    ('ca', 'https://epg.pw/xmltv/epg_CA.xml.gz', 9),
+    ('au', 'https://epg.pw/xmltv/epg_AU.xml.gz', 10),
+    ('nz', 'https://epg.pw/xmltv/epg_NZ.xml.gz', 11),
+    ('de', 'https://epg.pw/xmltv/epg_DE.xml.gz', 12),
+    ('fr', 'https://epg.pw/xmltv/epg_FR.xml.gz', 13),
+    ('br', 'https://epg.pw/xmltv/epg_BR.xml.gz', 14),
+    ('ru', 'https://epg.pw/xmltv/epg_RU.xml.gz', 15),
+    ('vn', 'https://epg.pw/xmltv/epg_VN.xml.gz', 16),
+    ('ph', 'https://epg.pw/xmltv/epg_PH.xml.gz', 17),
+    ('id', 'https://epg.pw/xmltv/epg_ID.xml.gz', 18),
+    ('in', 'https://epg.pw/xmltv/epg_IN.xml.gz', 19),
+    ('za', 'https://epg.pw/xmltv/epg_ZA.xml.gz', 20),
+    ('dy', 'https://epg.112114.xyz/pp.xml', 21),
 )
-EPG_PREFIX = {'hk': 'hk_', 'tw': 'tw_', 'ccsh': '', 'cn': 'cn_', 'sg': 'sg_', 'my': 'my_', 'jp': 'jp_'}
+EPG_PREFIX = {
+    'hk': 'hk_', 'tw': 'tw_', 'ccsh': '', 'cn': 'cn_', 'sg': 'sg_', 'my': 'my_', 'jp': 'jp_',
+    'us': 'us_', 'gb': 'gb_', 'ca': 'ca_', 'au': 'au_', 'nz': 'nz_', 'de': 'de_', 'fr': 'fr_',
+    'br': 'br_', 'ru': 'ru_', 'vn': 'vn_', 'ph': 'ph_', 'id': 'id_', 'in': 'in_', 'za': 'za_',
+    'dy': 'dy_',
+}
+# 模糊匹配时源与频道地区的兼容表（None 表示不限）：避免把同名的外区频道错配节目单
+EPG_FUZZY_REGIONS = {
+    'hk': {'香港', '台湾', '澳门', '综合'},
+    'tw': {'台湾', '香港', '综合'},
+    'cn': {'综合', '东南亚', '香港', '澳门', '台湾'},
+    'sg': {'东南亚', '综合', '香港', '台湾'},
+    'my': {'东南亚', '综合'},
+    'jp': {'日本', '综合', '韩国'},
+    'us': {'美国', '综合', '英国', '拉美', '欧洲'},
+    'gb': {'英国', '综合', '美国', '欧洲'},
+    'ca': {'综合', '美国'},
+    'au': {'综合', '英国'},
+    'nz': {'综合'},
+    'de': {'欧洲', '综合'},
+    'fr': {'欧洲', '综合', '拉美'},
+    'br': {'拉美', '综合'},
+    'ru': {'欧洲', '综合'},
+    'vn': {'东南亚'},
+    'ph': {'东南亚'},
+    'id': {'东南亚'},
+    'in': {'综合', '东南亚'},
+    'za': {'综合'},
+}
 
 _lock = threading.Lock()
 _catalog = []            # [{'name','channels':[{'slug','name','url','logo','epg'}]}]
@@ -297,6 +375,10 @@ _epg_mem = None          # (xml bytes, fetched_at)
 _epg_fetch_lock = threading.Lock()
 _epg_refreshing = False
 _epg_by_slug = {}        # slug -> 带前缀的 EPG id
+_epg_icons = {}          # 带前缀的 EPG id -> epg.pw 台标地址
+_tvlogo_index = None     # 归一化中文名 -> wanglindl/TVlogo 文件名
+_tvlogos_index = None    # 英文 slug -> tv-logos 相对路径
+_default_logo = None     # 无台标频道的兜底台标（TMXK）
 _slug_map = None         # 归一化频道名 -> slug（持久化）
 _epg_map = None          # 归一化频道名 -> {'src','cid','name'}（持久化）
 
@@ -432,7 +514,7 @@ def _save_json_map(filename, data):
 
 def set_cache_dir(path):
     """设置台标/节目单/映射缓存目录（主程序传入 <data_dir>/hsj-cache）。"""
-    global _cache_dir, _slug_map, _epg_map
+    global _cache_dir, _slug_map, _epg_map, _epg_by_slug, _epg_icons
     _cache_dir = path or ''
     if _cache_dir:
         try:
@@ -441,6 +523,12 @@ def set_cache_dir(path):
             _cache_dir = ''
     _slug_map = _load_json_map('hsj-slug-map.json')
     _epg_map = _load_json_map('hsj-epg-map.json')
+    # 重启后先用上次的 EPG 绑定与台标图标，避免清单已出但 tvg-id 暂未对齐
+    state = _load_json_map('hsj-epg-state.json')
+    if isinstance(state.get('by_slug'), dict):
+        _epg_by_slug = {str(k): str(v) for k, v in state['by_slug'].items() if v}
+    if isinstance(state.get('icons'), dict):
+        _epg_icons = {str(k): str(v) for k, v in state['icons'].items() if v}
 
 
 # ---- 频道名归一化（繁简 / 噪声 / 品牌） ----
@@ -906,8 +994,13 @@ def _stable_slug(group, name):
 
 def _make_channel(group, name, url, source_logo='', urls=None):
     logo, epg, src_logo = _meta_for(name, source_logo)
+    slug = _stable_slug(group, name)
+    # 清单刷新会重建频道对象；已合并的 EPG 绑定按 slug 保留，避免刷新后 tvg-id 退回旧值
+    dyn_epg = _epg_by_slug.get(slug)
+    if dyn_epg:
+        epg = dyn_epg
     return {
-        'slug': _stable_slug(group, name),
+        'slug': slug,
         'name': name,
         'url': url,
         'urls': urls or [url],
@@ -1654,12 +1747,108 @@ def _mark_logo_failed(slug):
         _logo_fail_until[slug] = time.time() + LOGO_FAIL_TTL
 
 
+def _load_json_file(path):
+    try:
+        with open(path, encoding='utf-8') as stream:
+            data = json.load(stream)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _tvlogo_file(name):
+    """中文频道名 -> wanglindl/TVlogo 文件名（港澳台等）。"""
+    global _tvlogo_index
+    if _tvlogo_index is None:
+        _tvlogo_index = _load_json_file(TVLOGO_INDEX_FILE)
+    for loose, alias in ((False, False), (True, False), (True, True)):
+        key = _norm_key(name, loose, alias)
+        if key and key in _tvlogo_index:
+            return _tvlogo_index[key]
+    return ''
+
+
+def _slug_ascii(name):
+    text = (name or '').lower().replace('&', ' and ')
+    return re.sub(r'[^a-z0-9]+', '-', text).strip('-')
+
+
+def _tvlogos_rel(name, group):
+    """英文频道名 + 地区分组 -> tv-logos 仓库相对路径（countries/<国家>/<文件>）。"""
+    global _tvlogos_index
+    if _tvlogos_index is None:
+        _tvlogos_index = _load_json_file(TVLOGOS_INDEX_FILE)
+    base = _slug_ascii(name)
+    if not base:
+        return ''
+    allowed = TVLOGOS_GROUP_DIRS.get(group)
+    for cand in (base, re.sub(r'-(hd|fhd|sd|4k|8k|uhd)$', '', base)):
+        entry = _tvlogos_index.get(cand)
+        if not entry:
+            continue
+        items = [entry] if isinstance(entry, str) else entry
+        if not isinstance(items, list):
+            continue
+        for rel in items:
+            if not isinstance(rel, str):
+                continue
+            if allowed and rel.split('/', 1)[0] not in allowed:
+                continue
+            return rel
+    return ''
+
+
+def _default_logo_bytes():
+    """无台标频道的兜底台标（TMXK），读一次常驻内存。"""
+    global _default_logo
+    if _default_logo is None:
+        try:
+            with open(DEFAULT_LOGO_FILE, 'rb') as stream:
+                data = stream.read(LOGO_MAX_BYTES + 1)
+            _default_logo = data if data.startswith(b'\x89PNG') else b''
+        except OSError:
+            _default_logo = b''
+    return _default_logo
+
+
+def _extra_logo_candidates(slug):
+    """CCSH/母源之外的台标来源：EPG 图标、wanglindl/TVlogo、tv-logos。"""
+    entry = _channel_entry(slug)
+    if not entry:
+        return []
+    name, group = entry[0], entry[1]
+    urls = []
+    epg_id = epg_of(slug)
+    if epg_id:
+        with _lock:
+            icon = _epg_icons.get(epg_id, '')
+        if icon.startswith(('http://', 'https://')):
+            urls.append(icon)
+    fn = _tvlogo_file(name)
+    if fn:
+        quoted = urllib.parse.quote(fn)
+        urls.extend(base + quoted for base in TVLOGO_MIRRORS)
+    rel = _tvlogos_rel(name, group)
+    if rel:
+        urls.extend(base + rel for base in TVLOGOS_MIRRORS)
+    return urls
+
+
+def _has_real_logo(ch, group=''):
+    """诊断统计用：频道是否有可命中的真实台标（不含 TMXK 兜底）。"""
+    if ch.get('logo') or ch.get('source_logo'):
+        return True
+    if ch.get('epg') and _epg_icons.get(ch['epg']):
+        return True
+    if _tvlogo_file(ch.get('name', '')):
+        return True
+    return bool(_tvlogos_rel(ch.get('name', ''), group or ch.get('group', '')))
+
+
 def logo_bytes(slug):
-    """返回频道台标 PNG 字节；CCSH 优先，母源自带 tvg-logo 兜底，失败有冷静期。"""
+    """返回频道台标 PNG 字节；CCSH/母源优先，其次 EPG 图标与公开台标库，最终回退 TMXK 默认台标。"""
     filename = logo_of(slug)
     source_logo = source_logo_of(slug)
-    if not filename and not source_logo:
-        return None
     data = _logo_from_mem(slug)
     if data:
         return data
@@ -1674,13 +1863,14 @@ def logo_bytes(slug):
         except OSError:
             pass
     if _logo_failed(slug):
-        return None
+        return _default_logo_bytes()
     candidates = []
     if filename and not filename.startswith(('http://', 'https://')):
         quoted = urllib.parse.quote(filename)
         candidates.extend(base + 'logo/' + quoted for base in CCSH_MIRRORS)
     if source_logo.startswith(('http://', 'https://')):
         candidates.append(source_logo)
+    candidates.extend(_extra_logo_candidates(slug))
     for url in candidates:
         data = _http_get(url, LOGO_TIMEOUT, LOGO_MAX_BYTES)
         if data and data.startswith(b'\x89PNG'):
@@ -1695,8 +1885,9 @@ def logo_bytes(slug):
                 except OSError:
                     pass
             return data
-    _mark_logo_failed(slug)
-    return None
+    if candidates:
+        _mark_logo_failed(slug)
+    return _default_logo_bytes()
 
 
 def _epg_disk_path():
@@ -1721,7 +1912,8 @@ def _epg_source_raw(src, url):
     raw = _http_get(url, EPG_TIMEOUT, EPG_GZ_MAX_BYTES)
     if not raw:
         return None, True
-    return raw, True
+    # 按魔数判断是否 gzip：epg.pw 为 .gz，112114 为明文 XML
+    return raw, raw[:2] == b'\x1f\x8b'
 
 
 _PROG_CH_BYTES_RE = re.compile(rb'<programme\s+channel="([^"]+)"')
@@ -1799,34 +1991,90 @@ def _epg_entries(idx):
         for display in names:
             for loose in (False, True):
                 key = _norm_key(display, loose)
-                if key:
-                    entries[key].append((0, '', cid, display, 'exact' if not loose else 'loose'))
+                if not key or (loose and len(key) < 3):
+                    continue
+                entries[key].append((0, '', cid, display, 'exact' if not loose else 'loose'))
             alias_key = _norm_key(display, True, True)
-            if alias_key != _norm_key(display, True):
+            if alias_key and len(alias_key) >= 3 and alias_key != _norm_key(display, True):
                 entries[alias_key].append((0, '', cid, display, 'alias'))
     return entries
 
 
-def _epg_match(name, entries):
+def _epg_fuzzy_buckets(entries):
+    """按首字符分桶，把模糊匹配从全表扫描降到同首字候选。"""
+    buckets = collections.defaultdict(list)
+    for key in entries:
+        if key:
+            buckets[key[0]].append(key)
+    return buckets
+
+
+def _digits_of(text):
+    return re.findall(r'\d+', text or '')
+
+
+def _brand_same(left, right):
+    """模糊匹配用：要求品牌前缀完全一致，避免 STAR/Starz、Earth/EarthX 这类误配。"""
+    a, b = _brand(left), _brand(right)
+    return bool(a) and a == b
+
+
+def _epg_key(name):
+    """EPG 映射缓存键：宽松归一化，过短（tv/channel 被去掉后只剩 1~2 字符）时回退精确键，避免撞车。"""
+    key = _norm_key(name, True)
+    if len(key) < 3:
+        key = _norm_key(name, False) or (name or '')
+    return key
+
+
+def _brand_compat(name, display):
+    """宽松归一化命中后的品牌校验：英文名去噪后品牌词须一致，避免 CTV News/TVC News 这类撞键。"""
+    a_key = _norm_key(name, False)
+    b_key = _norm_key(display, False)
+    if re.search(r'[\u4e00-\u9fff]', a_key) or re.search(r'[\u4e00-\u9fff]', b_key):
+        return True
+    return _brand_ok(a_key, b_key)
+
+
+def _epg_match(name, entries, buckets=None, allow_fuzzy=True):
     cand = []
     for loose, alias in ((False, False), (True, False), (True, True)):
         key = _norm_key(name, loose, alias)
-        if key in entries:
-            cand = list(entries[key])
+        if not key:
+            continue
+        # 宽松归一化会去掉 tv/channel 等词，短名容易撞车（如 TV 5 与 Channel 5 都归一为 5）
+        if loose and len(key) < 3:
+            continue
+        vals = entries.get(key)
+        if not vals:
+            continue
+        if loose:
+            vals = [v for v in vals if _brand_compat(name, v[3])]
+        if vals:
+            cand = list(vals)
             break
-    if not cand:
+    if not cand and allow_fuzzy:
         key = _norm_key(name, True)
         best, score = [], 0.0
-        for entry_key, values in entries.items():
-            if abs(len(entry_key) - len(key)) > 4:
-                continue
-            if not _brand_ok(key, entry_key):
-                continue
-            ratio = difflib.SequenceMatcher(None, key, entry_key).ratio()
-            if ratio > score:
-                best, score = values, ratio
-        if best and score >= 0.78:
-            cand = best
+        if len(key) >= 4:
+            pool = buckets.get(key[0], ()) if buckets is not None else entries.keys()
+            key_digits = _digits_of(key)
+            for entry_key in pool:
+                if entry_key == key:
+                    # 同名键已在宽松匹配阶段做过品牌校验，不再经模糊匹配绕过
+                    continue
+                if abs(len(entry_key) - len(key)) > 4:
+                    continue
+                if not _brand_same(key, entry_key):
+                    continue
+                # 数字不同（如 CANAL 3 / CANAL 32、SCTV15 / SCTV1）不视为同一频道
+                if key_digits != _digits_of(entry_key):
+                    continue
+                ratio = difflib.SequenceMatcher(None, key, entry_key).ratio()
+                if ratio > score:
+                    best, score = entries[entry_key], ratio
+            if best and score >= 0.82:
+                cand = best
     if not cand:
         return None
     kind_prio = {'exact': 0, 'alias': 1, 'loose': 2, 'fuzzy': 3}
@@ -1850,9 +2098,16 @@ def _epg_match_source(pending, idx, entries, src, prefix, assigned, index):
     global _epg_map
     used = set()
     changed = False
-    for ch, key in pending:
+    buckets = _epg_fuzzy_buckets(entries)
+    fuzzy_regions = EPG_FUZZY_REGIONS.get(src)
+    for item in pending:
+        ch, key = item[0], item[1]
+        group = item[2] if len(item) > 2 else ''
         slug = ch['slug']
         if slug in assigned:
+            continue
+        # 源与频道地区不兼容时整源跳过（如土耳其 STAR 不应匹配加拿大同名台）
+        if fuzzy_regions is not None and group and group not in fuzzy_regions:
             continue
         cached = _epg_map.get(key) if key else None
         pick = None
@@ -1861,7 +2116,7 @@ def _epg_match_source(pending, idx, entries, src, prefix, assigned, index):
         elif src == 'ccsh' and ch.get('epg') and ch['epg'] in idx:
             pick = (ch['epg'], ch['name'])
         else:
-            matched = _epg_match(ch['name'], entries)
+            matched = _epg_match(ch['name'], entries, buckets, True)
             if matched:
                 pick = matched
         if not pick:
@@ -1897,7 +2152,7 @@ def _epg_keep_programme(block, used, prefix, out):
 
 def _epg_build():
     """按优先级逐源流式处理 EPG：边读边匹配裁剪，单源内存与文件大小无关。"""
-    global _catalog, _slug_index, _epg_by_slug, _epg_map
+    global _catalog, _slug_index, _epg_by_slug, _epg_icons, _epg_map
     if not _catalog:
         catalog()
     if _epg_map is None:
@@ -1905,8 +2160,9 @@ def _epg_build():
     with _lock:
         groups = [{'name': g['name'], 'channels': list(g['channels'])} for g in _catalog]
         index = dict(_slug_index)
-    pending = [(ch, _norm_key(ch['name'], True)) for g in groups for ch in g['channels']]
+    pending = [(ch, _epg_key(ch['name']), g['name']) for g in groups for ch in g['channels']]
     assigned = {}
+    icons = {}
     changed = False
     out = ['<?xml version="1.0" encoding="UTF-8"?>', '<tv generator-info-name="ysp-hsj-merged">']
 
@@ -1928,6 +2184,9 @@ def _epg_build():
                 block = chan_blocks.get(cid)
                 if block:
                     out.append(block)
+                    im = re.search(r'<icon\s+src="([^"]+)"', block)
+                    if im and im.group(1):
+                        icons[prefix + cid] = im.group(1)
             # 第二遍只解码命中频道的节目块；其余块在字节层直接跳过
             used_b = {cid.encode('utf-8') for cid in used}
             for block_b in _iter_epg_blocks(raw, is_gz, b'<programme ', b'</programme>'):
@@ -1942,10 +2201,12 @@ def _epg_build():
     if changed:
         _save_json_map('hsj-epg-map.json', _epg_map)
     by_slug = {slug: EPG_PREFIX.get(src, '') + cid for slug, (src, cid) in assigned.items()}
+    _save_json_map('hsj-epg-state.json', {'by_slug': by_slug, 'icons': icons})
     with _lock:
         _catalog = groups
         _slug_index = index
         _epg_by_slug = by_slug
+        _epg_icons = icons
     out.append('</tv>')
     return '\n'.join(out).encode('utf-8')
 
@@ -2052,7 +2313,7 @@ def status():
         overseas_channels = sum(
             len(g['channels']) for g in _catalog if is_overseas_group(g['name'])
         )
-        logo_matched = sum(1 for g in _catalog for ch in g['channels'] if ch.get('logo'))
+        logo_matched = sum(1 for g in _catalog for ch in g['channels'] if _has_real_logo(ch, g['name']))
         epg_matched = sum(1 for g in _catalog for ch in g['channels'] if ch.get('epg'))
         relay_urls = len(_relay_urls)
         return {

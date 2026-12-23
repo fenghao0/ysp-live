@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221z'
+__version__ = '20261223a'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2922,7 +2922,8 @@ def huashijie_m3u_lines (proto :str ,host :str ,group_filter =None ,overseas_onl
                 continue
             cname =ch ['name']
             tid =ch .get ('epg')or ch ['slug']
-            logo_attr =f' tvg-logo="{proto }://{host }/hsj_logo/{ch ["slug"]}.png"'if ch .get ('logo')else ''
+            # 台标统一走网关：无真实台标的频道由 /hsj_logo 返回 TMXK 默认台标，订阅里不再留空
+            logo_attr =f' tvg-logo="{proto }://{host }/hsj_logo/{ch ["slug"]}.png"'
             out .append (f'#EXTINF:-1 tvg-id="{tid }" tvg-name="{cname }"{logo_attr } group-title="{gname }",{cname }')
             out .append (f'{proto }://{host }/{ch ["slug"]}.m3u8')
     return out 

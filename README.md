@@ -84,6 +84,8 @@ sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/insta
 
 兼容标准 M3U 订阅的播放器均可使用，例如 APTv、VLC、PotPlayer、Kodi、Tivimate 以及各类电视盒子/手机直播 App。带 EPG 与回看标签的播放器可直接显示节目指南和 7 天回看。
 
+更多播放器选择与使用技巧，可参考：[全平台 IPTV 播放器推荐](https://tmxk.pp.ua/d/118-quan-wang-shou-fa-openwrtdocker-ji-su-bu-shu-chang-kan-2026shi-jie-bei-104-chang-4k-ji-qing-zhi-bo/2)。
+
 </details>
 
 <details>

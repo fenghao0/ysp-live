@@ -50,7 +50,7 @@ try :
     from providers import multicast as _mc 
 except Exception :
     _mc =None 
-__version__ = '20261224c'
+__version__ = '20261224d'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -1058,6 +1058,10 @@ class Resolver :
                 app_session .linked_channels .discard (ch_slug )
     def zap_debounced (self ,channel :str )->bool :
         if channel in TRUE_4K_CHANNELS :
+            return False 
+        # JCE 时移网关持续 15006 时，先出 1080p 只能落在 BK(糊流/403)，等 10 秒才升 10M 是负收益；
+        # 央视/外语频道直接跳过防抖，走设备协议高码率。JCE 恢复后标记自动清除。
+        if channel in BACKEND_CHANNELS and _jce_15006_active ():
             return False 
         # cctv11/12/14/15/16/17 的 JCE 时移只返回已失效的旧回看域名（liverecord.video.cloud.cctv.com）、
         # BK 分片 403，没有可用的 1080p 兜底；换台防抖只会先返回 503 再等 10 秒，
@@ -2496,6 +2500,21 @@ def _wrap (cmd ,body ,reqid ,id_obj :dict |None =None ):
     struct .pack_into ('>i',out ,1 ,len (out ))
     return bytes (out )
 
+# JCE 时移网关 15006（时移类 CMD 定向拒绝，客户端无法绕过）感知：
+# 命中后的一段时间内，央视跳过换台防抖直接走设备协议 10M 高码率，
+# 避免先出 1080p(BK 糊流/403) 再等 10 秒；JCE 恢复正常后自动清除标记。
+JCE_15006_HOLD_SEC =900.0 
+_jce_15006_until =0.0 
+def _jce_15006_active ()->bool :
+    return time .time ()<_jce_15006_until 
+def _jce_15006_hit ():
+    global _jce_15006_until 
+    _jce_15006_until =time .time ()+JCE_15006_HOLD_SEC 
+    log ('[JCE] 时移网关 errCode=15006，央视临时跳过换台防抖直出设备协议高码率',min_interval =120.0 )
+def _jce_15006_clear ():
+    global _jce_15006_until 
+    _jce_15006_until =0.0 
+
 def _unwrap (data ):
     if data [:1 ]!=b'\x13'or data [-1 :]!=b'\x03'or len (data )<90 :
         return None 
@@ -2509,6 +2528,13 @@ def _unwrap (data ):
     if payload [:1 ]!=b'&'or payload [-1 :]!=b'(':
         return None 
     rc =R (payload [16 :-1 ]).struct ()
+    outer =rc .get (0 )
+    if isinstance (outer ,dict ):
+        err_code =outer .get (2 )
+        if err_code ==15006 :
+            _jce_15006_hit ()
+        elif err_code ==0 :
+            _jce_15006_clear ()
     return rc .get (1 )or b''
 
 def _jce_playback_candidates (url :str )->list [str ]:
@@ -2590,6 +2616,7 @@ def _send_jce_timeshift_once (body :bytes ,ident :dict )->dict :
     resp_body =_unwrap (raw )
     if not resp_body :
         raise RuntimeError ('bad response')
+    _jce_15006_clear ()
     return R (resp_body ).struct ()
 
 def jce_timeshift_url (pid ,sid ,start ,end ,stream ='fhd',*,is_foreground :bool =True ,cancel_check =None ):

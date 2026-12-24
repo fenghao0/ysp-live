@@ -50,7 +50,7 @@ try :
     from providers import multicast as _mc 
 except Exception :
     _mc =None 
-__version__ = '20261224d'
+__version__ = '20261224e'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2503,17 +2503,169 @@ def _wrap (cmd ,body ,reqid ,id_obj :dict |None =None ):
 # JCE 时移网关 15006（时移类 CMD 定向拒绝，客户端无法绕过）感知：
 # 命中后的一段时间内，央视跳过换台防抖直接走设备协议 10M 高码率，
 # 避免先出 1080p(BK 糊流/403) 再等 10 秒；JCE 恢复正常后自动清除标记。
-JCE_15006_HOLD_SEC =900.0 
+JCE_15006_HOLD_SEC =float (os .environ .get ('YSP_JCE_15006_HOLD_SEC','3600')or 3600 )
+JCE_15006_PROBE_INTERVAL_SEC =float (os .environ .get ('YSP_JCE_15006_PROBE_SEC','120')or 120 )
 _jce_15006_until =0.0 
+_jce_15006_lock =threading .RLock ()
+_jce_15006_state_path =''
+_jce_15006_last_probe_at =0.0 
 def _jce_15006_active ()->bool :
-    return time .time ()<_jce_15006_until 
-def _jce_15006_hit ():
+    with _jce_15006_lock :
+        return time .time ()<_jce_15006_until 
+def _jce_15006_remaining ()->float :
+    with _jce_15006_lock :
+        return max (0.0 ,_jce_15006_until -time .time ())
+def _jce_15006_persist ():
+    if not _jce_15006_state_path :
+        return 
+    try :
+        tmp =_jce_15006_state_path +'.tmp'
+        with open (tmp ,'w')as f :
+            json .dump ({'until':_jce_15006_until ,'saved_at':time .time ()},f )
+        os .replace (tmp ,_jce_15006_state_path )
+    except Exception :
+        pass 
+def _jce_15006_set_until (until_ts ):
     global _jce_15006_until 
-    _jce_15006_until =time .time ()+JCE_15006_HOLD_SEC 
-    log ('[JCE] 时移网关 errCode=15006，央视临时跳过换台防抖直出设备协议高码率',min_interval =120.0 )
+    with _jce_15006_lock :
+        _jce_15006_until =float (until_ts or 0.0 )
+    _jce_15006_persist ()
+def _jce_15006_hit ():
+    _jce_15006_set_until (time .time ()+JCE_15006_HOLD_SEC )
+    log ('[JCE] 时移网关 errCode=15006，进入 15006 保护（央视直出设备高码率，卫视优先歌华备线，后台低频探测恢复）',min_interval =120.0 )
 def _jce_15006_clear ():
     global _jce_15006_until 
-    _jce_15006_until =0.0 
+    with _jce_15006_lock :
+        was_active =time .time ()<_jce_15006_until 
+        if _jce_15006_until ==0.0 and not was_active :
+            return 
+        _jce_15006_until =0.0 
+    _jce_15006_persist ()
+    if was_active :
+        log ('[JCE] 时移网关已恢复（不再返回 15006），JCE 主线路恢复可用')
+        try :
+            threading .Thread (target =_recover_jce_channels_after_15006 ,daemon =True ,name ='jce-15006-recover').start ()
+        except Exception :
+            pass 
+def init_jce_15006_state (data_dir :str ):
+    global _jce_15006_state_path ,_jce_15006_until 
+    if data_dir :
+        _jce_15006_state_path =os .path .join (data_dir ,'jce-15006.json')
+    with _jce_15006_lock :
+        _jce_15006_until =0.0 
+    if _jce_15006_state_path and os .path .isfile (_jce_15006_state_path ):
+        try :
+            with open (_jce_15006_state_path ,'r')as f :
+                d =json .load (f )
+            until =float (d .get ('until')or 0.0 )
+            if until >time .time ():
+                # 重启后保留未过期的 15006 状态，同时给一个有限的保底窗口由恢复探测接管续期/清除
+                with _jce_15006_lock :
+                    _jce_15006_until =min (until ,time .time ()+JCE_15006_HOLD_SEC )
+                log (f'[JCE] 已从磁盘恢复 15006 保护状态（剩余约 {int(_jce_15006_remaining())}s，后台探测确认中）')
+        except Exception :
+            pass 
+def _jce_gateway_call (cmd :int ,body_bytes :bytes ,timeout :float =12.0 ):
+    """直接调用 JCE 网关并返回 (外层 errCode, 内层 body bytes)，不触发全局 15006 标记副作用。
+    供恢复探测与官方 EPG 等辅助接口使用。"""
+    ident =get_jce_identity ()
+    reqid =int (time .time ()*1000 )&2147483647 
+    packet =_wrap (cmd ,body_bytes ,reqid ,ident )
+    req =urllib .request .Request ('https://jacc.ysp.cctv.cn',data =packet ,method ='POST')
+    req .add_header ('Content-Type','application/octet-stream')
+    with urllib .request .urlopen (req ,timeout =timeout )as resp :
+        raw =resp .read ()
+    if not raw or raw [:1 ]!=b'\x13'or raw [-1 :]!=b'\x03'or len (raw )<90 :
+        raise RuntimeError ('bad jce packet')
+    flags =struct .unpack ('>i',raw [21 :25 ])[0 ]
+    payload =raw [89 :-1 ]
+    if flags &2 :
+        payload =gzip .decompress (payload )
+    if payload [:1 ]!=b'&'or payload [-1 :]!=b'(':
+        raise RuntimeError ('bad jce envelope')
+    rc =R (payload [16 :-1 ]).struct ()
+    outer =rc .get (0 )if isinstance (rc .get (0 ),dict )else {}
+    return int (outer .get (2 ,-1 )or 0 ),(rc .get (1 )or b'')
+def _probe_jce_15006_once ()->str :
+    """单发一次 25312 探测时移网关是否仍返回 15006。返回 'blocked' / 'clear' / 'error'。"""
+    global _jce_15006_last_probe_at 
+    _jce_15006_last_probe_at =time .time ()
+    ch =CHANNEL_MAP .get ('cctv1')
+    if ch is None :
+        return 'error'
+    now_i =int (time .time ())
+    w =W ()
+    w .string (str (ch .pid ),0 )
+    w .string (str (ch .sid ),1 )
+    w .long (now_i -29 ,2 )
+    w .long (now_i ,3 )
+    w .string ('fhd',4 )
+    try :
+        outer_err ,inner_b =_jce_gateway_call (25312 ,w .out (),timeout =10.0 )
+    except Exception as e :
+        log (f'[JCE] 15006 恢复探测网络异常: {type(e).__name__}: {e}',min_interval =300.0 )
+        return 'error'
+    if outer_err ==15006 :
+        _jce_15006_hit ()
+        return 'blocked'
+    if outer_err ==0 and inner_b :
+        try :
+            inner_err =R (inner_b ).struct ().get (0 ,0 )
+        except Exception :
+            inner_err =0 
+        if inner_err ==15006 :
+            _jce_15006_hit ()
+            return 'blocked'
+        # 只要不是 15006（含正常 errCode=0 或普通限流 35005），说明 15006 拦截已解除
+        _jce_15006_clear ()
+        return 'clear'
+    log (f'[JCE] 15006 恢复探测返回非 0 外层码 {outer_err}，保持观察',min_interval =300.0 )
+    return 'error'
+def _jce_15006_probe_loop ():
+    # 后台低频探测：只在 15006 生效期间按固定间隔单发一次探测，不占用业务 JCE 全局闸门，不影响换台。
+    interval =max (60.0 ,JCE_15006_PROBE_INTERVAL_SEC )
+    while True :
+        time .sleep (5.0 )
+        try :
+            if not _jce_15006_active ():
+                continue 
+            now =time .time ()
+            if now -_jce_15006_last_probe_at <interval :
+                continue 
+            _probe_jce_15006_once ()
+        except Exception as e :
+            log (f'[JCE] 15006 探测循环异常: {e}',min_interval =300.0 )
+def _recover_jce_channels_after_15006 ():
+    # 15006 解除后，把因 15006 落到歌华/BK 的频道（非歌华主线路白名单、非 FORCE_BK）主动切回 JCE。
+    now =time .time ()
+    cands =[]
+    for ch in list (CHANNEL_MAP .values ()):
+        try :
+            if ch .slug in FORCE_BK or _gehua_primary (ch ):
+                continue 
+            with ch .lock :
+                mode =ch .mode 
+            if mode not in ('gehua','bk'):
+                continue 
+            active =ch .has_live_client ()or (now -float (ch .last_access or 0.0 ))<max (60.0 ,IDLE_TIMEOUT )
+            if active :
+                cands .append (ch )
+        except Exception :
+            continue 
+    if not cands :
+        return 
+    ok_cnt =0 
+    for ch in cands :
+        if ch .slug in FORCE_BK or _gehua_primary (ch )or _jce_15006_active ():
+            continue 
+        if _try_recover_jce (ch ,is_foreground =False ):
+            build_playlist (ch ,holdback =True )
+            ch .last_error =''
+            ok_cnt +=1 
+    log (f'[JCE] 15006 恢复回切完成：已将 {ok_cnt}/{len(cands)} 个备用线路频道切回 JCE 主线路',min_interval =30.0 )
+class JceGatewayBlocked (RuntimeError ):
+    """15006 保护期内业务侧跳过 25312 直接走备线（区别于 35005/冷却限流 JceRateLimited）。"""
+    pass 
 
 def _unwrap (data ):
     if data [:1 ]!=b'\x13'or data [-1 :]!=b'\x03'or len (data )<90 :
@@ -3025,9 +3177,205 @@ def multicast_m3u_lines (proto :str ,host :str ,group_filter =None )->list [str 
         return []
 
 
+OFFICIAL_EPG_ENABLED =os .environ .get ('YSP_EPG_ENABLED','1').lower ()not in ('0','false','no')
+OFFICIAL_EPG_REFRESH_SEC =float (os .environ .get ('YSP_EPG_REFRESH_SEC','10800')or 10800 )
+_official_epg_lock =threading .RLock ()
+_official_epg_cache_path =''
+_official_epg_store :dict ={'updated_at':0.0 ,'channels':{}}
+_official_epg_xml =''
+_official_epg_last_attempt =0.0 
+_official_epg_last_error =''
+_official_epg_refreshing =False 
+
+def _epg_xml_escape (s :str )->str :
+    return str (s or '' ).replace ('&','&amp;').replace ('<','&lt;').replace ('>','&gt;').replace ('"','&quot;')
+
+def _epg_xmltv_ts (ts :float )->str :
+    lt =time .localtime (ts )
+    return time .strftime ('%Y%m%d%H%M%S',lt )+' '+(time .strftime ('%z',lt )or '+0800')
+
+def _build_official_epg_xml ()->str :
+    with _official_epg_lock :
+        chans =dict (_official_epg_store .get ('channels')or {})
+    parts =['<?xml version="1.0" encoding="UTF-8"?>','<tv generator-info-name="ysp-live-official-epg">']
+    # 按主程序 unique_channels 顺序输出，保证频道顺序整齐
+    ordered_slugs =[m ['slug']for m in global_channel_dir .unique_channels ()]
+    by_slug ={v ['slug']:k for k ,v in chans .items ()if isinstance (v ,dict )and v .get ('slug')}
+    for slug in ordered_slugs :
+        tid =by_slug .get (slug )
+        if tid is None :
+            continue 
+        info =chans [tid ]
+        icon =str (info .get ('logo')or '')
+        parts .append (f'<channel id="{_epg_xml_escape (tid )}"><display-name>{_epg_xml_escape (info .get ("name"))}</display-name>'+(f'<icon src="{_epg_xml_escape (icon )}" />' if icon else '')+'</channel>')
+    prog_count =0 
+    for slug in ordered_slugs :
+        tid =by_slug .get (slug )
+        if tid is None :
+            continue 
+        info =chans [tid ]
+        tid_e =_epg_xml_escape (tid )
+        for start ,end ,title in info .get ('progs')or []:
+            if not start or not end or end <=start :
+                continue 
+            parts .append (f'<programme start="{_epg_xmltv_ts (start )}" stop="{_epg_xmltv_ts (end )}" channel="{tid_e}"><title lang="zh-CN">{_epg_xml_escape (title )}</title></programme>')
+            prog_count +=1 
+    parts .append ('</tv>')
+    return '\n'.join (parts )+'\n'
+
+def _official_epg_status ()->dict :
+    with _official_epg_lock :
+        n_ch =len (_official_epg_store .get ('channels')or {})
+        upd =_official_epg_store .get ('updated_at')or 0.0 
+    age =int (time .time ()-upd )if upd else None 
+    return {'enabled':OFFICIAL_EPG_ENABLED ,'channels':n_ch ,'age_sec':age ,'refreshing':_official_epg_refreshing ,'last_error':_official_epg_last_error }
+
+def _fetch_epg_for_channel (cnlid :str )->list :
+    w =W ()
+    w .string (str (cnlid ),0 )
+    outer_err ,inner_b =_jce_gateway_call (24897 ,w .out (),timeout =15.0 )
+    if outer_err !=0 or not inner_b :
+        raise RuntimeError (f'gateway errCode={outer_err}')
+    st =R (inner_b ).struct ()
+    if st .get (0 ,-1 )!=0 :
+        raise RuntimeError (f'errCode={st .get(0)} {st .get(1)}')
+    now =time .time ()
+    min_ts =now -3 *86400.0 
+    max_ts =now +2 *86400.0 
+    out =[]
+    for it in (st .get (2 )or []):
+        if not isinstance (it ,dict ):
+            continue 
+        start =it .get (1 )or 0 
+        dur =it .get (6 )or 0 
+        title =it .get (3 )or ''
+        if isinstance (title ,dict ):
+            title =title .get (0 )or ''
+        title =str (title ).strip ()
+        try :
+            start =int (start )
+            dur =int (dur )
+        except Exception :
+            continue 
+        if not start or not title :
+            continue 
+        end =start +(dur if dur >0 else 1800 )
+        if end <min_ts or start >max_ts :
+            continue 
+        out .append ((start ,end ,title ))
+    out .sort (key =lambda x :x [0 ])
+    dedup =[]
+    last_start =None 
+    for row in out :
+        if row [0 ]==last_start :
+            continue 
+        dedup .append (row )
+        last_start =row [0 ]
+    return dedup 
+
+def refresh_official_epg_once ()->tuple [int ,int ]:
+    global _official_epg_last_attempt ,_official_epg_last_error ,_official_epg_xml ,_official_epg_refreshing 
+    _official_epg_last_attempt =time .time ()
+    _official_epg_refreshing =True 
+    try :
+        return _refresh_official_epg_inner ()
+    finally :
+        _official_epg_refreshing =False 
+
+def _refresh_official_epg_inner ()->tuple [int ,int ]:
+    global _official_epg_last_error ,_official_epg_xml 
+    _official_epg_last_attempt =time .time ()
+    metas =global_channel_dir .unique_channels ()
+    with _official_epg_lock :
+        new_channels =dict (_official_epg_store .get ('channels')or {})
+    ok_cnt =0 
+    last_err =''
+    for idx ,meta in enumerate (metas ):
+        if idx >0 :
+            time .sleep (1.5 )
+        cnlid =str (meta .get ('pid')or '')
+        if not cnlid :
+            continue 
+        tid =meta .get ('tvg_id')or meta ['slug']
+        try :
+            progs =_fetch_epg_for_channel (cnlid )
+            if progs :
+                new_channels [tid ]={'slug':meta ['slug'],'name':meta ['name'],'logo':meta .get ('logo')or '','progs':progs }
+                ok_cnt +=1 
+            else :
+                last_err =f"{meta ['slug']}: empty"
+        except Exception as e :
+            last_err =f"{meta ['slug']}: {type(e).__name__} {str(e)[:60]}"
+    with _official_epg_lock :
+        # 只有拿到结果（含沿用旧缓存合并后）才替换；全败时保留旧数据
+        if ok_cnt >0 :
+            _official_epg_store ['channels']=new_channels 
+            _official_epg_store ['updated_at']=time .time ()
+        xml_body =_build_official_epg_xml ()
+        _official_epg_xml =xml_body 
+        snapshot ={'updated_at':_official_epg_store ['updated_at'],'channels':_official_epg_store ['channels']}
+    _official_epg_last_error =''if ok_cnt >=40 else (last_err or '多数频道拉取失败')
+    if _official_epg_cache_path and ok_cnt >0 :
+        try :
+            tmp =_official_epg_cache_path +'.tmp'
+            with open (tmp ,'w')as f :
+                json .dump (snapshot ,f ,ensure_ascii =False )
+            os .replace (tmp ,_official_epg_cache_path )
+        except Exception :
+            pass 
+    log (f'[EPG] 官方节目单刷新完成: 成功 {ok_cnt}/{len(metas)} 个频道，本地缓存已更新'+((f' (部分失败: {last_err})')if ok_cnt <len (metas )and last_err else ''))
+    return ok_cnt ,len (metas )
+
+def init_official_epg (data_dir :str ):
+    global _official_epg_cache_path ,_official_epg_xml 
+    if not OFFICIAL_EPG_ENABLED :
+        return 
+    if data_dir :
+        _official_epg_cache_path =os .path .join (data_dir ,'official-epg.json')
+    if _official_epg_cache_path and os .path .isfile (_official_epg_cache_path ):
+        try :
+            with open (_official_epg_cache_path ,'r')as f :
+                d =json .load (f )
+            if isinstance (d ,dict )and d .get ('channels'):
+                with _official_epg_lock :
+                    _official_epg_store ['channels']=d ['channels']
+                    _official_epg_store ['updated_at']=float (d .get ('updated_at')or 0.0 )
+                    _official_epg_xml =_build_official_epg_xml ()
+                log (f'[EPG] 已从磁盘加载官方节目单缓存（{len(d["channels"])} 个频道）')
+        except Exception as e :
+            log (f'[EPG] 读取本地节目单缓存失败: {e}')
+    threading .Thread (target =_official_epg_loop ,daemon =True ,name ='official-epg').start ()
+
+def _official_epg_loop ():
+    # 启动 20s 后开始首轮拉取，避免与开机设备协议初始化抢资源
+    time .sleep (20.0 )
+    while True :
+        try :
+            now =time .time ()
+            with _official_epg_lock :
+                upd =float (_official_epg_store .get ('updated_at')or 0.0 )
+                n_ch =len (_official_epg_store .get ('channels')or {})
+            # 缓存不完整（不足 50 台）时优先补全，间隔 10 分钟；完整后按设定周期（默认 3 小时）刷新
+            if n_ch >=50 and (now -max (upd ,_official_epg_last_attempt ))<OFFICIAL_EPG_REFRESH_SEC :
+                time .sleep (15.0 )
+                continue 
+            if now -_official_epg_last_attempt <600.0 :
+                time .sleep (15.0 )
+                continue 
+            refresh_official_epg_once ()
+        except Exception as e :
+            global _official_epg_last_error 
+            _official_epg_last_error =f'{type(e).__name__}: {str(e)[:80]}'
+            log (f'[EPG] 官方节目单刷新异常: {_official_epg_last_error}',min_interval =600.0 )
+            time .sleep (60.0 )
+
 def build_m3u_header (proto :str ,host :str ,with_hsj_epg :bool =False )->str :
     url_tvg ='https://epg.zsdc.eu.org/t.xml.gz,https://epg.pw/xmltv/epg_CN.xml.gz'
     x_tvg ='https://epg.zsdc.eu.org/t.xml.gz'
+    if OFFICIAL_EPG_ENABLED :
+        local_epg =f'{proto }://{host }/epg.xml'
+        url_tvg =url_tvg +','+local_epg 
+        x_tvg =x_tvg +','+local_epg 
     if with_hsj_epg :
         local_epg =f'{proto }://{host }/hsj_epg.xml'
         url_tvg =url_tvg +','+local_epg 
@@ -3458,6 +3806,7 @@ class Channel :
         self .mode =('gehua' if (_gehuaws is not None and _gehuaws .has_channel (slug )
                                  and (WS_GEHUA_PRIMARY_ALL or slug in WS_GEHUA_PRIMARY_SLUGS ))else 'jce')
         self .gehua_retry_at =0.0  # 歌华主线路失败回退 JCE 后，到点再试歌华
+        self .gehua_fail_streak =0  # 歌华连续失败次数（主线路白名单防抖用）
         self .last_pdt =''
         self .jce_m3u8_url =''
         self .jce_url_soft_expire =0.0 
@@ -3532,6 +3881,8 @@ def _parse_jce_playlist_segments (text :str ,base_url :str )->list :
     return segs
 
 def jce_fetch (ch ,is_foreground :bool =False ):
+    if _jce_15006_active ():
+        raise JceGatewayBlocked ('JCE 15006 保护期内跳过 25312 时移请求')
     headers =_jce_playlist_headers ()
     if is_foreground :
         cancel_check =lambda :not ch .has_live_client ()
@@ -3735,11 +4086,15 @@ def _gehua_primary (ch ):
 def _default_mode (ch ):
     return 'gehua' if _gehua_primary (ch )else 'jce'
 def _gehua_primary_refresh (ch ,is_foreground ):
-    """白名单内的卫视主线路走中国视听歌华。返回 True/False 表示已处理，None 表示走原有 JCE/BK 逻辑。"""
+    """白名单内的卫视主线路走中国视听歌华。返回 True/False 表示已处理，None 表示走原有 JCE/BK 逻辑。
+    防抖动策略：单次歌华失败先沿用现有歌华列表原地重试（不记录全局备线熔断），连续 >=3 次失败才临时回退；
+    15006 期间回退跳过必败的 JCE，且有歌华缓存列表时继续留在歌华重试、不轻易掉进 BK 糊流。"""
     if ch .mode =='gehua':
         try :
             ok =gehua_refresh (ch )
             if ok :
+                ch .gehua_fail_streak =0 
+                ch .gehua_retry_at =0.0 
                 _backup_record (True )
                 ch .backup_fail_count =0 
                 ch .last_error =''
@@ -3748,35 +4103,58 @@ def _gehua_primary_refresh (ch ,is_foreground ):
         except JceClientDisconnected :
             return False 
         except Exception as gh_error :
-            ch .gehua_retry_at =time .time ()+60.0 
-            _backup_record (False )
-            log (f'[{ch .slug}] 歌华主线路失败，回退 JCE: {type(gh_error).__name__}: {str(gh_error)[:80]}',min_interval=10.0 )
-            try :
-                ok =jce_refresh (ch ,is_foreground =is_foreground )
-            except JceClientDisconnected :
-                return False 
-            except Exception as jce_error :
+            streak =int (getattr (ch ,'gehua_fail_streak',0 )or 0 )+1 
+            ch .gehua_fail_streak =streak 
+            with ch .lock :
+                has_gh_pl =bool (ch .gehua_playlist and '#EXTM3U' in ch .gehua_playlist )
+            if streak <3 or (_jce_15006_active ()and has_gh_pl ):
+                if has_gh_pl :
+                    log (f'[{ch .slug}] 歌华主线路第 {streak} 次刷新失败，沿用现有歌华列表原地重试: {type(gh_error).__name__}: {str(gh_error)[:60]}',min_interval=10.0 )
+                    ch .last_error =('Gehua transient: %s'%gh_error )[:120 ]
+                    ch .last_ok =time .time ()
+                    return True 
+                ch .gehua_retry_at =time .time ()+20.0 
+                log (f'[{ch .slug}] 歌华主线路连续 {streak} 次失败且无缓存列表，准备临时回退: {type(gh_error).__name__}',min_interval=10.0 )
+            else :
+                ch .gehua_retry_at =time .time ()+30.0 
+            if streak >=3 :
+                _backup_record (False )
+            log (f'[{ch .slug}] 歌华主线路连续 {streak} 次失败，尝试临时回退 (15006={_jce_15006_active()})',min_interval=10.0 )
+            if _jce_15006_active ():
+                # 15006 期间 JCE 必败，不消耗 JCE 闸门；直接尝试 BK 作为最后兜底
+                jce_error =JceGatewayBlocked ('15006 active')
+            else :
                 try :
-                    ch .mode ='bk'
-                    ok =bk_refresh (ch )
-                except Exception as bk_error :
-                    ch .last_error =('Gehua: %s; JCE: %s; BK: %s'%(gh_error ,jce_error ,bk_error ))[:160 ]
-                    ch .mode ='gehua'
+                    ok =jce_refresh (ch ,is_foreground =is_foreground )
+                except JceClientDisconnected :
                     return False 
+                except Exception as jce_error :
+                    ok =False 
                 if ok :
+                    ch .mode ='jce'
+                    ch .entered_backup_at =time .time ()
                     ch .backup_fail_count =0 
                     ch .last_error =''
                     ch .last_ok =time .time ()
-                    log (f'[{ch .slug}] 歌华/JCE 暂不可用，已回退 BK 线路',min_interval=10.0 )
+                    log (f'[{ch .slug}] 歌华主线路失败，已临时回退 JCE 线路',min_interval=10.0 )
                     return True 
+            try :
+                ch .mode ='bk'
+                ok =bk_refresh (ch )
+            except JceClientDisconnected :
                 return False 
-            ch .mode ='jce'
-            ch .entered_backup_at =time .time ()
-            ch .backup_fail_count =0 
-            ch .last_error =''
-            ch .last_ok =time .time ()
-            log (f'[{ch .slug}] 歌华主线路失败，已临时回退 JCE 线路',min_interval=10.0 )
-            return True 
+            except Exception as bk_error :
+                ch .last_error =('Gehua: %s; JCE: %s; BK: %s'%(gh_error ,jce_error ,bk_error ))[:160 ]
+                ch .mode ='gehua'
+                return False 
+            if ok :
+                ch .backup_fail_count =0 
+                ch .last_error =''
+                ch .last_ok =time .time ()
+                log (f'[{ch .slug}] 歌华/JCE 暂不可用，已回退 BK 线路',min_interval=10.0 )
+                return True 
+            ch .mode ='gehua'
+            return False 
         return False 
     if ch .mode in ('jce','bk')and time .time ()>=getattr (ch ,'gehua_retry_at',0.0 ):
         try :
@@ -3784,6 +4162,7 @@ def _gehua_primary_refresh (ch ,is_foreground ):
             if ok :
                 _backup_record (True )
                 ch .mode ='gehua'
+                ch .gehua_fail_streak =0 
                 ch .entered_backup_at =0.0 
                 ch .backup_fail_count =0 
                 ch .last_error =''
@@ -3793,8 +4172,10 @@ def _gehua_primary_refresh (ch ,is_foreground ):
         except JceClientDisconnected :
             return False 
         except Exception :
-            ch .gehua_retry_at =time .time ()+60.0 
-            _backup_record (False )
+            ch .gehua_retry_at =time .time ()+20.0 
+            ch .gehua_fail_streak =int (getattr (ch ,'gehua_fail_streak',0 )or 0 )+1 
+            if ch .gehua_fail_streak >=3 :
+                _backup_record (False )
     return None 
 JCE_RECOVER_ENABLED =os .environ .get ('YSP_JCE_RECOVER','1').lower ()not in ('0','false','no')
 JCE_RECOVER_WAIT_MAX =12.0  # JCE 冷却剩余不超过此值时，等待其结束后回切主线路
@@ -3847,10 +4228,8 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
             try :
                 ch .mode = 'bk'
                 ok =bk_refresh (ch )
-                _backup_record (ok )
                 return ok 
             except Exception as bk_error :
-                _backup_record (False )
                 ch .last_error = ('JCE: %s; Gehua: %s; BK: %s' % (jce_error ,gh_error ,bk_error ))[:160]
                 ch .mode = 'gehua'
                 return False 
@@ -3858,10 +4237,8 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
     log (f'[{ch.slug}] JCE 异常/限流，自动切换 bkliveinfo: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
     try :
         ok =bk_refresh (ch )
-        _backup_record (ok )
         return ok 
     except Exception as bk_error :
-        _backup_record (False )
         ch .last_error = ('JCE: %s; BK: %s' % (jce_error ,bk_error ))[:120]
         return False 
 def refresh_once (ch ,is_foreground :bool =False ):
@@ -3880,6 +4257,7 @@ def refresh_once (ch ,is_foreground :bool =False ):
         cd_rem0 =global_jce_gate .cooldown_remaining ()
         stay_sec =time .time ()-getattr (ch ,'entered_backup_at',0.0 )
         if (JCE_RECOVER_ENABLED and cd_rem0 <=0.0
+                and not _jce_15006_active ()
                 and stay_sec >=BACKUP_MAX_STAY_SEC
                 and ch .slug not in FORCE_BK ):
             # 无论回切成功与否都重置驻留计时：失败时避免每轮都撞 JCE 闸门，
@@ -3929,7 +4307,8 @@ def refresh_once (ch ,is_foreground :bool =False ):
                         log(f'[{ch.slug}] 歌华暂不可用，已回退 BK 线路', min_interval=15.0)
                 except Exception as bk_error:
                     ch.last_error = ('Gehua: %s; BK: %s' % (gh_error, bk_error))[:120]
-        _backup_record (backup_ok )
+        if ch .mode == 'gehua' :
+            _backup_record (backup_ok )
         if backup_ok:
             ch.backup_fail_count = 0
             ok = True
@@ -3939,7 +4318,7 @@ def refresh_once (ch ,is_foreground :bool =False ):
             # JCE 是主线路、质量最好且通常只是短暂限流。若冷却已过或即将结束，
             # 直接等待剩余冷却后回切 JCE，避免频道长时间卡在持续 403 的备线上。
             cd_rem =global_jce_gate .cooldown_remaining ()
-            if JCE_RECOVER_ENABLED and cd_rem <=JCE_RECOVER_WAIT_MAX :
+            if JCE_RECOVER_ENABLED and cd_rem <=JCE_RECOVER_WAIT_MAX and not _jce_15006_active ():
                 if cd_rem >0 :
                     time .sleep (cd_rem +0.2 )
                 ok =_try_recover_jce (ch ,is_foreground =is_foreground )
@@ -4308,6 +4687,18 @@ class Handler (BaseHTTPRequestHandler ):
             else :
                 self ._send (404 ,'not found\n',head_only =head_only )
             return 
+        if path =='/epg.xml':
+            with _official_epg_lock :
+                epg_body =_official_epg_xml 
+            if epg_body and '#EXTM3U'not in epg_body :
+                host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+                raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+                proto =raw_proto if raw_proto in ('http','https')else 'http'
+                epg_body =epg_body .replace ('src="/logos/',f'src="{proto}://{host}/logos/')
+                self ._send (200 ,epg_body ,'application/xml; charset=utf-8',head_only =head_only ,extra_headers ={'Cache-Control':'public, max-age=1800'})
+                return 
+            self ._send (503 ,'官方节目单正在加载中，请稍后重试\n',head_only =head_only )
+            return 
         if path =='/health':
             now =time .time ()
             sess =resolver .state .app_session if resolver else None 
@@ -4340,7 +4731,9 @@ class Handler (BaseHTTPRequestHandler ):
             "zgst4k":(_zgst4k .status ()if _zgst4k else {"provider":"zgst4k","channels":0}),
             "gehua":(_gehuaws .status ()if _gehuaws else {"provider":"gehua","channels":0}),
             "multicast":(_mc .status ()if _mc else {"provider":"multicast","enabled":False}),
-            "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts"]
+            "jce_15006":{"active":_jce_15006_active (),"remaining_sec":int (_jce_15006_remaining ())},
+            "official_epg":_official_epg_status (),
+            "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/epg.xml","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts"]
             }
             self ._send (200 ,json .dumps (health_data ,ensure_ascii =False ,indent =2 ),'application/json; charset=utf-8',head_only =head_only )
             return 
@@ -4465,6 +4858,8 @@ class Handler (BaseHTTPRequestHandler ):
                     info .append (f"组播分组: {'已启用'if _mc_st .get ('ready')else '未就绪'}, 识别地区={_mc_loc}({_mc_reg.get ('source','-')}), 清单频道 {_mc_st .get ('channels',0)} 个/线路 {_mc_st .get ('lines',0)} 条, 测速缓存 {_mc_st .get ('probed',0)} 路/跨运营商替换 {_mc_st .get ('cross_isp',0)} 路, 更新于 {str (_mc_age )+'s 前'if _mc_age is not None else '未知'}, 错误={_mc_st .get ('last_error')or '无'}")
                 except Exception :
                     pass 
+            info .append (f"官方本地 EPG: {_official_epg_status ()} (/epg.xml)")
+            info .append (f"JCE 15006 保护: active={_jce_15006_active ()} remaining={int(_jce_15006_remaining ())}s")
             info .append (f"分片内存缓存: 条目={c_stats ['count']}, 占用={c_stats ['size_mb']}MB, 命中率={c_stats ['hit_rate']} (命中:{c_stats ['hits']}/未中:{c_stats ['misses']})")
             info .append ('--- 频道状态列表 ---')
             for ch_meta in global_channel_dir .unique_channels ():
@@ -4930,6 +5325,12 @@ class Handler (BaseHTTPRequestHandler ):
                     trigger_background_refresh (ch )
                 self.send_live_playlist(ch, cached_source, cached_pl, head_only, cached=True)
                 return 
+            if _jce_15006_active () and canonical in active_backend_channels :
+                # 15006 保护期内高码率频道直出设备协议暂未就绪时，直接走伴生引擎兜底，不进入 JCE/BK 空转
+                upstream_pl =fetch_upstream_engine_playlist (canonical ,self .headers .get ('Host',f'localhost:{server_port }'),proto )
+                if upstream_pl and '#EXTM3U'in upstream_pl :
+                    self.send_live_playlist(ch, 'engine', upstream_pl, head_only)
+                    return 
             ch .register_client (self .connection )
             try :
                 ensure_channel (ch )
@@ -5092,6 +5493,9 @@ def main ():
             pass 
     _ ,jce_from_disk =init_jce_identity (data_dir )
     log (f"[系统] JCE 1080p 身份就绪: iOS 50001 ({'已加载持久化状态'if jce_from_disk else '已生成新设备状态'}, 窗口复用 14m)")
+    init_jce_15006_state (data_dir )
+    threading .Thread (target =_jce_15006_probe_loop ,daemon =True ,name ='jce-15006-probe').start ()
+    init_official_epg (data_dir )
     global active_backend_channels 
     only_4k_mode =args .only_4k or (os .environ .get ('YSP_ONLY_4K_DEVICE','').lower ()in ('1','true','yes'))
     links_limit =max (0 ,int (args .links_per_device ))
@@ -5151,6 +5555,8 @@ def main ():
             log ('组播分组: 已启用 (自动识别本机国内IP归属省份+运营商, 央视+卫视每频道一条最佳直连组播地址, 随 /all.m3u 在超高清之后输出, 独立订阅 /mc.m3u, YSP_MC_REGION 可覆盖)')
         else :
             log ('组播分组: 已关闭 (YSP_MC_ENABLED=0)')
+    if OFFICIAL_EPG_ENABLED :
+        log (f'官方本地 EPG: 已启用 (由 JCE 24897 官方节目单后台慢速生成 /epg.xml，追加到订阅 url-tvg 末尾；YSP_EPG_ENABLED=0 可关闭)')
     log (f'全频道订阅:   http://localhost:{args .port }/all.m3u')
     log (f'系统健康度:   http://localhost:{args .port }/health')
     log (f'实时诊断日志: http://localhost:{args .port }/diag')

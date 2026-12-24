@@ -7,8 +7,12 @@
 选源策略（部署在用户路由器上，只部署一次，本机国内 IP 归属基本不变）：
 - 自动识别本机国内 IP 的省份 + 运营商（国内接口，不能用会走代理的 ipinfo），
   结果持久化缓存，12 小时复查一次；支持 YSP_MC_REGION（如 河北联通）强制覆盖；
-- 优先级：同运营商+同省 → 同运营商最近省 → 同省其他运营商 → 物理最近省份，
+- 第一层（网络归属）：同运营商+同省 → 同运营商最近省 → 同省其他运营商 → 物理最近省份，
   距离按省级坐标（省会经纬度）算大圆距离；同一标签多实例取编号最小的一条；
+- 第二层（延迟+码率）：同运营商候选为默认选择；仅当同运营商源实测码率偏低(<4Mbps)
+  且同省其他运营商候选码率 ≥ 其 1.5 倍、首包延迟达标(≤1.5s)时，才跨运营商替换；
+  测速在后台按需并发进行（每路拉 1.5s 估算码率+首包耗时），结果缓存 6 小时，
+  不常驻测速、不阻塞列表生成；测速未完成/失败时保持同运营商规则；
 - 每个频道只输出一条最佳直连地址，不经过网关中转，无额外 CPU/内存开销；
 - 清单 30 分钟刷新一次并缓存到 data 目录；识别失败或清单不可用时返回空，
   主程序据此不显示组播分组。
@@ -24,6 +28,7 @@
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import math
 import os
@@ -42,6 +47,16 @@ RETRY_INTERVAL = 60.0          # 地区/清单缺失时的重试间隔
 FETCH_TIMEOUT = 15.0
 DETECT_TIMEOUT = 5.0
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
+
+# 第二层测速：同运营商优先，仅码率差距明显（>=1.5 倍）且延迟达标时跨运营商
+LOW_BITRATE_MBPS = 4.0         # 同运营商源低于该码率才考虑跨运营商替换
+CROSS_ISP_RATIO = 1.5          # 跨运营商源码率至少达到同运营商源的 1.5 倍
+PROBE_DURATION = 1.5           # 每路探测拉流时长（秒）
+PROBE_MAX_BYTES = 8 * 1024 * 1024
+PROBE_TTFT_MAX = 1.5           # 跨运营商源首包延迟上限（秒）
+PROBE_TTL = 21600.0            # 测速结果缓存 6 小时
+PROBE_WORKERS = 4              # 并发探测线程数
+PROBE_RETRY_GAP = 20.0         # 探测线程巡检间隔
 
 UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
       'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36')
@@ -75,16 +90,22 @@ _IPV4_RE = re.compile(r'(\d{1,3}(?:\.\d{1,3}){3})')
 
 _lock = threading.RLock()
 _wake = threading.Event()
+_probe_wake = threading.Event()
 _started = False
 _data_dir = ''
 _source_path = ''
 _region_path = ''
+_probe_path = ''
 
 _channels: dict[str, list[dict]] = {}
 _updated_at = 0.0
 _region: dict | None = None
 _last_attempt = 0.0
 _last_error = ''
+_probe_cache: dict[str, dict] = {}   # url -> {'ts','mbps','ttfb','ok'}
+_wanted: dict[str, str] = {}         # slug -> 组播清单中的频道名（只探测实际输出的频道）
+_cross_choice: dict[str, bool] = {}  # slug -> 当前是否因码率优势选了跨运营商源
+_probe_started = False
 
 
 def _enabled() -> bool:
@@ -306,6 +327,138 @@ def _target_names(slug: str, name: str | None = None) -> list[str]:
     return res
 
 
+def _candidates(lines: list[dict], region: dict):
+    """返回 (ranked, A, B_list)：A=同运营商最佳候选，B_list=同省其他运营商候选（按标签去重取前 2）。"""
+    ranked = [(_rank(ln, region), ln) for ln in lines]
+    ranked.sort(key=lambda x: x[0])
+    a = None
+    b_list = []
+    seen_b = set()
+    for rank, ln in ranked:
+        tier = rank[0]
+        if tier in (0, 1):
+            if a is None:
+                a = (rank, ln)
+        elif tier == 2:
+            if ln['label'] in seen_b:
+                continue
+            seen_b.add(ln['label'])
+            if len(b_list) < 2:
+                b_list.append((rank, ln))
+    return ranked, a, b_list
+
+
+def _probe_get(url: str) -> dict | None:
+    now = time.time()
+    with _lock:
+        p = _probe_cache.get(url)
+    if not p:
+        return None
+    ttl = PROBE_TTL if p.get('ok') else 600.0
+    if now - float(p.get('ts', 0) or 0) > ttl:
+        return None
+    return dict(p)
+
+
+def _probe_url(url: str) -> dict:
+    """拉取约 1.5 秒组播流，返回实际码率(Mbps)与首包延迟(秒)。"""
+    started = time.monotonic()
+    first_byte_at = None
+    total = 0
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': '*/*'})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=4.0) as resp:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                if first_byte_at is None:
+                    first_byte_at = time.monotonic()
+                total += len(chunk)
+                if time.monotonic() - started >= PROBE_DURATION or total >= PROBE_MAX_BYTES:
+                    break
+        elapsed = max(0.001, time.monotonic() - started)
+        if first_byte_at is None or total < 64 * 1024:
+            return {'ok': False, 'mbps': 0.0, 'ttfb': None}
+        return {'ok': True, 'mbps': round(total * 8.0 / elapsed / 1e6, 2),
+                'ttfb': round(first_byte_at - started, 2)}
+    except Exception:
+        return {'ok': False, 'mbps': 0.0, 'ttfb': None}
+
+
+def _probe_targets() -> list[str]:
+    """根据已请求的频道列表，找出需要测速的 URL（同运营商源优先；偏低时才测同省其他运营商）。"""
+    now = time.time()
+    urls = []
+    with _lock:
+        region = dict(_region) if _region else None
+        channels = _channels
+        wanted = list(_wanted.items())
+        cache = dict(_probe_cache)
+    if not region or not channels:
+        return urls
+
+    def need(url):
+        p = cache.get(url)
+        if not p:
+            return True
+        ttl = PROBE_TTL if p.get('ok') else 600.0
+        return now - float(p.get('ts', 0) or 0) > ttl
+
+    for slug, target in wanted:
+        lines = channels.get(target)
+        if not lines:
+            continue
+        _ranked, a, b_list = _candidates(lines, region)
+        if a is None:
+            continue
+        url_a = a[1]['url']
+        if need(url_a):
+            urls.append(url_a)
+            continue
+        p = cache.get(url_a)
+        if p and (not p.get('ok') or float(p.get('mbps') or 0) < LOW_BITRATE_MBPS):
+            for _rb, lnb in b_list:
+                ub = lnb['url']
+                if need(ub):
+                    urls.append(ub)
+    return list(dict.fromkeys(urls))
+
+
+def _probe_round() -> None:
+    if not _enabled():
+        return
+    urls = _probe_targets()
+    if not urls:
+        return
+    now = time.time()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
+        results = list(pool.map(_probe_url, urls))
+    with _lock:
+        for url, res in zip(urls, results):
+            res = dict(res)
+            res['ts'] = time.time()
+            _probe_cache[url] = res
+        # 清理过期缓存，避免长期运行时无限增长
+        for url in list(_probe_cache.keys()):
+            p = _probe_cache.get(url) or {}
+            ttl = PROBE_TTL if p.get('ok') else 600.0
+            if now - float(p.get('ts', 0) or 0) > ttl * 2:
+                _probe_cache.pop(url, None)
+    _save_probe()
+
+
+def _probe_worker() -> None:
+    while True:
+        try:
+            _probe_round()
+        except Exception:
+            pass
+        _probe_wake.wait(PROBE_RETRY_GAP)
+        _probe_wake.clear()
+
+
 def best(slug: str, name: str | None = None) -> dict | None:
     if not _enabled():
         return None
@@ -319,12 +472,47 @@ def best(slug: str, name: str | None = None) -> dict | None:
             lines = channels.get(target)
             if not lines:
                 continue
-            ranked = [(_rank(ln, region), ln) for ln in lines]
-            rank, pick = min(ranked, key=lambda x: x[0])
-            out = dict(pick)
-            out['tier'] = rank[0]
-            out['tier_label'] = TIER_LABELS.get(rank[0], '')
-            out['distance_km'] = round(rank[1], 1) if rank[1] < 99999.0 else None
+            if _wanted.get(slug) != target:
+                _wanted[slug] = target
+                _probe_wake.set()
+            ranked, a, b_list = _candidates(lines, region)
+            cross = False
+            replaced = None
+            if a is not None:
+                rank_a, ln_a = a
+                pick_rank, pick_line = rank_a, ln_a
+                pa = _probe_get(ln_a['url'])
+                a_mbps = float(pa.get('mbps') or 0) if pa else 0.0
+                if pa and (not pa.get('ok') or a_mbps < LOW_BITRATE_MBPS):
+                    best_b = None
+                    for rb, lnb in b_list:
+                        pb = _probe_get(lnb['url'])
+                        if not pb or not pb.get('ok'):
+                            continue
+                        mb = float(pb.get('mbps') or 0)
+                        if best_b is None or mb > best_b[0]:
+                            best_b = (mb, rb, lnb, pb)
+                    if best_b:
+                        b_mbps, rb, lnb, pb = best_b
+                        need_mbps = max(LOW_BITRATE_MBPS, a_mbps * CROSS_ISP_RATIO)
+                        ttfb_ok = pb.get('ttfb') is not None and float(pb['ttfb']) <= PROBE_TTFT_MAX
+                        if b_mbps >= need_mbps and ttfb_ok:
+                            pick_rank, pick_line = rb, lnb
+                            cross = True
+                            replaced = {'label': ln_a['label'], 'mbps': round(a_mbps, 2)}
+            else:
+                pick_rank, pick_line = ranked[0]
+            out = dict(pick_line)
+            out['tier'] = pick_rank[0]
+            out['tier_label'] = TIER_LABELS.get(pick_rank[0], '')
+            out['distance_km'] = round(pick_rank[1], 1) if pick_rank[1] < 99999.0 else None
+            out['cross_isp'] = cross
+            if replaced:
+                out['replaced'] = replaced
+            p = _probe_get(pick_line['url'])
+            if p:
+                out['probe'] = {'mbps': p.get('mbps'), 'ttfb': p.get('ttfb'), 'ok': p.get('ok')}
+            _cross_choice[slug] = cross
             return out
     return None
 
@@ -357,8 +545,45 @@ def _save_region() -> None:
         pass
 
 
+def _save_probe() -> None:
+    if not _probe_path:
+        return
+    with _lock:
+        data = {k: dict(v) for k, v in _probe_cache.items()}
+    try:
+        tmp = _probe_path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, _probe_path)
+    except Exception:
+        pass
+
+
+def _load_probe() -> None:
+    if not _probe_path or not os.path.exists(_probe_path):
+        return
+    try:
+        with open(_probe_path, 'r', encoding='utf-8') as f:
+            obj = json.load(f)
+        if not isinstance(obj, dict):
+            return
+        now = time.time()
+        loaded = {}
+        for url, p in obj.items():
+            if not isinstance(p, dict):
+                continue
+            ttl = PROBE_TTL if p.get('ok') else 600.0
+            if now - float(p.get('ts', 0) or 0) <= ttl:
+                loaded[url] = p
+        with _lock:
+            _probe_cache.clear()
+            _probe_cache.update(loaded)
+    except Exception:
+        pass
+
+
 def set_data_dir(data_dir: str | None) -> None:
-    global _data_dir, _source_path, _region_path, _channels, _updated_at, _region
+    global _data_dir, _source_path, _region_path, _probe_path, _channels, _updated_at, _region
     _data_dir = data_dir or ''
     if not _data_dir:
         return
@@ -368,6 +593,8 @@ def set_data_dir(data_dir: str | None) -> None:
         pass
     _source_path = os.path.join(_data_dir, 'mc-source.txt')
     _region_path = os.path.join(_data_dir, 'mc-region.json')
+    _probe_path = os.path.join(_data_dir, 'mc-probe.json')
+    _load_probe()
     if os.path.exists(_source_path):
         try:
             with open(_source_path, 'r', encoding='utf-8', errors='replace') as f:
@@ -496,6 +723,10 @@ def start(data_dir: str | None = None) -> None:
         return
     _started = True
     threading.Thread(target=_worker, daemon=True, name='multicast-refresh').start()
+    global _probe_started
+    if not _probe_started:
+        _probe_started = True
+        threading.Thread(target=_probe_worker, daemon=True, name='multicast-probe').start()
 
 
 def ensure_fresh() -> None:
@@ -518,6 +749,9 @@ def status() -> dict:
         updated = _updated_at
         last_error = _last_error
     ready = bool(_enabled() and region and channels_n)
+    with _lock:
+        probed_n = sum(1 for url in _probe_cache if _probe_get(url) is not None)
+        cross_n = sum(1 for v in _cross_choice.values() if v)
     return {
         'provider': 'multicast',
         'group': GROUP_NAME,
@@ -529,5 +763,7 @@ def status() -> dict:
         'lines': lines_n,
         'updated_age': int(now - updated) if updated else None,
         'refresh_interval': int(REFRESH_INTERVAL),
+        'probed': probed_n,
+        'cross_isp': cross_n,
         'last_error': last_error,
     }

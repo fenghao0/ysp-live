@@ -50,7 +50,7 @@ try :
     from providers import multicast as _mc 
 except Exception :
     _mc =None 
-__version__ = '20261224b'
+__version__ = '20261224c'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2420,6 +2420,11 @@ class JceSignGate :
             self ._prune_cancelled_locked ()
             self .cond .notify_all ()
 
+    def wake (self )->None :
+        # 换台时立即唤醒排队中的签名等待者，让被取消的旧频道尽快让出、新频道优先拿配额。
+        with self .cond :
+            self .cond .notify_all ()
+
     def stats (self )->dict :
         with self .cond :
             return {
@@ -2536,7 +2541,7 @@ JCE_FAST_FALLBACK_WAIT_SEC =1.5
 BACKUP_HEALTH_WINDOW =60.0 
 BACKUP_FAIL_OPEN_THRESHOLD =2  # 单个频道歌华+BK同时失败即记2次，一次试探即熔断
 BACKUP_MAX_STAY_SEC =12.0  # 备线驻留超过该时长且 JCE 冷却已过，主动回切主线路
-BACKUP_DOWN_MEMORY =300.0  # 备线失败后保持熔断判定的时长，避免空闲后首次换台又去试探 403 死路
+BACKUP_DOWN_MEMORY =1800.0  # 备线失败后保持熔断判定的时长（30 分钟），避免空闲后首次换台又去试探 403 死路
 # 卫视主线路白名单：默认仅河北卫视(hebws)优先走中国视听歌华，其余卫视保持 JCE 主线路（歌华仍为备线）。
 # 环境变量 YSP_WS_GEHUA_SLUGS 可覆盖：逗号分隔 slug（如 hebws,zjws），填 all 表示全部有歌华源的卫视。
 _WS_GEHUA_PRIMARY_RAW =os .environ .get ('YSP_WS_GEHUA_SLUGS','hebws').strip ().lower ()
@@ -3501,7 +3506,11 @@ def _parse_jce_playlist_segments (text :str ,base_url :str )->list :
 
 def jce_fetch (ch ,is_foreground :bool =False ):
     headers =_jce_playlist_headers ()
-    cancel_check =(lambda :not ch .has_live_client ())if is_foreground else None
+    if is_foreground :
+        cancel_check =lambda :not ch .has_live_client ()
+    else :
+        # 后台刷新：频道被更新的换台请求取代后立即取消其排队中的 JCE 签名，把配额让给新频道。
+        cancel_check =lambda :_is_superseded (ch )
     if time .time ()<ch .jce_dead_host_until :
         raise DeadHostError ('dead cdn host')
     for attempt in range (2 ):
@@ -3704,6 +3713,7 @@ def _gehua_primary_refresh (ch ,is_foreground ):
         try :
             ok =gehua_refresh (ch )
             if ok :
+                _backup_record (True )
                 ch .backup_fail_count =0 
                 ch .last_error =''
                 ch .last_ok =time .time ()
@@ -3712,6 +3722,7 @@ def _gehua_primary_refresh (ch ,is_foreground ):
             return False 
         except Exception as gh_error :
             ch .gehua_retry_at =time .time ()+60.0 
+            _backup_record (False )
             log (f'[{ch .slug}] 歌华主线路失败，回退 JCE: {type(gh_error).__name__}: {str(gh_error)[:80]}',min_interval=10.0 )
             try :
                 ok =jce_refresh (ch ,is_foreground =is_foreground )
@@ -3744,6 +3755,7 @@ def _gehua_primary_refresh (ch ,is_foreground ):
         try :
             ok =gehua_refresh (ch )
             if ok :
+                _backup_record (True )
                 ch .mode ='gehua'
                 ch .entered_backup_at =0.0 
                 ch .backup_fail_count =0 
@@ -3755,6 +3767,7 @@ def _gehua_primary_refresh (ch ,is_foreground ):
             return False 
         except Exception :
             ch .gehua_retry_at =time .time ()+60.0 
+            _backup_record (False )
     return None 
 JCE_RECOVER_ENABLED =os .environ .get ('YSP_JCE_RECOVER','1').lower ()not in ('0','false','no')
 JCE_RECOVER_WAIT_MAX =12.0  # JCE 冷却剩余不超过此值时，等待其结束后回切主线路
@@ -3937,6 +3950,10 @@ def refresh_once (ch ,is_foreground :bool =False ):
 _latest_channel_lock =threading .Lock ()
 _latest_channel_slug =''
 _latest_channel_ts =0.0 
+def _is_superseded (ch )->bool :
+    """该频道是否已被更新的换台请求取代（最新请求不是它，且比它最后访问更晚）。"""
+    with _latest_channel_lock :
+        return (ch .slug !=_latest_channel_slug and _latest_channel_ts >ch .last_access )
 def refresh_loop (ch ):
     log (f'[{ch .slug }] {defn_label (ch .defn )} 后台拉取启动 [{ch .mode }]',min_interval =10.0 )
     fails =0 
@@ -3950,17 +3967,13 @@ def refresh_loop (ch ):
         if ch.mode in ('jce', 'gehua', 'bk'):
             idle_gap =time .time ()-ch .last_access 
             if idle_gap >12.0 :
-                time .sleep (2.0 )
+                time .sleep (0.5 )
                 continue 
-            # 换台提速：别的频道刚被请求（用户已切台）时，旧频道 3 秒内就让出 JCE 签名配额，
-            # 不再等到 12 秒才暂停，避免旧频道抢签把新频道拖慢一个冷却周期。
-            if idle_gap >3.0 :
-                with _latest_channel_lock :
-                    superseded =(ch .slug !=_latest_channel_slug 
-                                and _latest_channel_ts >ch .last_access +0.5 )
-                if superseded :
-                    time .sleep (2.0 )
-                    continue 
+            # 换台提速：别的频道刚被请求（用户已切台）时，旧频道 1 秒内就让出 JCE 签名配额，
+            # 不再等到 12 秒才暂停；等待用 0.3s 短轮询，尽快把配额让给新频道。
+            if idle_gap >1.0 and _is_superseded (ch ):
+                time .sleep (0.3 )
+                continue 
         ok =refresh_once (ch ,is_foreground =False )
         if ok :
             build_playlist (ch ,holdback =True )
@@ -3984,6 +3997,7 @@ def ensure_channel (ch ):
     with _latest_channel_lock :
         _latest_channel_slug =ch .slug 
         _latest_channel_ts =now 
+    global_jce_gate .wake ()
     wait_only =False 
     with ch .lock :
         if ch ._starting :
@@ -4421,7 +4435,7 @@ class Handler (BaseHTTPRequestHandler ):
                     _mc_reg =_mc_st .get ('region')or {}
                     _mc_loc =f"{_mc_reg.get ('province','?')}{_mc_reg.get ('isp','')}"if _mc_reg else '未识别'
                     _mc_age =_mc_st .get ('updated_age')
-                    info .append (f"组播分组: {'已启用'if _mc_st .get ('ready')else '未就绪'}, 识别地区={_mc_loc}({_mc_reg.get ('source','-')}), 清单频道 {_mc_st .get ('channels',0)} 个/线路 {_mc_st .get ('lines',0)} 条, 更新于 {str (_mc_age )+'s 前'if _mc_age is not None else '未知'}, 错误={_mc_st .get ('last_error')or '无'}")
+                    info .append (f"组播分组: {'已启用'if _mc_st .get ('ready')else '未就绪'}, 识别地区={_mc_loc}({_mc_reg.get ('source','-')}), 清单频道 {_mc_st .get ('channels',0)} 个/线路 {_mc_st .get ('lines',0)} 条, 测速缓存 {_mc_st .get ('probed',0)} 路/跨运营商替换 {_mc_st .get ('cross_isp',0)} 路, 更新于 {str (_mc_age )+'s 前'if _mc_age is not None else '未知'}, 错误={_mc_st .get ('last_error')or '无'}")
                 except Exception :
                     pass 
             info .append (f"分片内存缓存: 条目={c_stats ['count']}, 占用={c_stats ['size_mb']}MB, 命中率={c_stats ['hit_rate']} (命中:{c_stats ['hits']}/未中:{c_stats ['misses']})")

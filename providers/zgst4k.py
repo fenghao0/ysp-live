@@ -8,12 +8,18 @@
 - 上游接口不可用时，有静态/备用线路的频道（河北、浙江、江苏）继续走备用线路，不随接口一起失效。
 
 线路说明：
-- 河北卫视 4K 使用官方静态 4K 源（试播流，无 token）；
+- 候选优先级（2026-12-25 调整）：探测确认的官方静态优质源首选（免 token，最稳，
+  中国视听接口故障时仍可播）→ API 新鲜签名地址 → 公开备用线路 → RTMP 转封装兜底；
+  同一地址在多来源重复时自动去重，保持优先级顺序；
+- 河北/江西/重庆/贵州 4K 已纳入官方静态优质源首选：河北 H.264 真4K ~7.4M（正式静态、
+  免 token 最稳），江西/重庆/贵州 HEVC 真4K（重庆/贵州为含 test 字样的试播静态地址）；
+- 东方/湖南为探测确认的低码率源（东方真4K ~2M、湖南实为1080p ~0.5M），仅经
+  QUALITY_NOTE 标注画质一般，不改频道名（避免破坏台标/EPG 映射）；
 - 浙江卫视 4K 上游为 RTMP，自动改用公开 HLS 线路；
 - 辽宁卫视 4K 上游仅 RTMP，由本机 ffmpeg 转封装为 HLS 后下发；
 - 广东卫视4K 上游 CDN 校验 UA，使用 aliplayer UA 即可正常播放；
 - 江西卫视4K 上游 CDN 同时校验 UA 与 Referer：UA 需为 AliPlayer 格式（aliplayer(appv=...)），
-  Referer 需含 chinaaudiovisual.cn（接口地址来源的请求已自动携带），满足后即可正常播放；
+  Referer 需含 chinaaudiovisual.cn（API 来源与静态源均经 REFERER_HOSTS 自动携带），满足后即可正常播放；
 - 同频道多线路：浙江/江苏/贵州/深圳（各 2 条）在订阅中以相同频道名重复列出多条线路
   （路由 /<slug>_alt.m3u8），只收录 4K 及以上线路；湖南上游（中国视听/芒果TV）与 fz、
   固定路径均为同一路 mgtv 流，重复线路无意义，已只保留主线路；
@@ -76,6 +82,9 @@ UA_OVERRIDE = {
     'chinaaudiovisual.gdtv.cn': 'aliplayer',
     'play4k-live-hls.jxtvcn.com.cn': ALIPLAYER_UA,
 }
+# 即使作为静态源（非 API 来源）也必须携带 Referer 的 CDN：
+# 江西卫视4K 上游同时校验 UA 与 Referer；重庆卫视4K 上游校验 Referer，缺则 403。
+REFERER_HOSTS = {'play4k-live-hls.jxtvcn.com.cn', 'lwhtest.cbgcloud.cn'}
 FETCH_TIMEOUT = 12.0
 PLAYLIST_MAX_BYTES = 2 * 1024 * 1024
 SEGMENT_MAX_BYTES = 40 * 1024 * 1024
@@ -95,9 +104,17 @@ FZ_ALT = {
                'http://45.192.97.170:8880/play/6561.m3u8'],
     'jsws4k': ['http://45.192.97.170:8880/play/10116.m3u8'],
 }
-# 官方静态 4K 源（无需 token，作为主线路候选/兜底）
+# 官方静态优质源（无需 token，2026-12-25 逐台探测确认的真 4K/高清）：
+# 作为首选候选 + API 故障兜底——即使中国视听接口不可用，这些频道仍能播。
+# - 河北：H.264 真4K ~7.4M（正式静态地址，最稳，免 token）；
+# - 江西：HEVC 真4K ~5.6M（静态，需 aliplayer UA + Referer，见 REFERER_HOSTS）；
+# - 重庆：HEVC 真4K ~5.4M（试播静态地址，需 Referer，见 REFERER_HOSTS）；
+# - 贵州：HEVC 真4K ~5.5M（试播静态地址，含 test 字样，长期稳定性待观察）。
 PRIMARY_STATIC = {
     'hebws4k': ['https://event.pull.hebtv.com/live/live101.m3u8'],
+    'jxws4k': ['https://play4k-live-hls.jxtvcn.com.cn/live-city/tv_jxtv1.m3u8'],
+    'cqws4k': ['https://lwhtest.cbgcloud.cn/live/cqtv_4k_test.m3u8'],
+    'gzws4k': ['https://gc6b9g2jvpee.gzstv.com/live/20261203zbtest_4K.m3u8'],
 }
 # 订阅中的同频道多线路条目：频道 -> 线路地址列表
 # 对应路由 <slug>_alt.m3u8、<slug>_alt2.m3u8 ...（订阅里频道名保持一致）
@@ -127,6 +144,13 @@ CHANNELS = [
     {'slug': 'hebws4k', 'name': '河北卫视4K', 'base': 'hebws', 'key': '河北卫视'},
 ]
 CHANNEL_BY_SLUG = {c['slug']: c for c in CHANNELS}
+
+# 探测确认的低码率源（分辨率达标但画质压缩重）：仅标注，不改频道名，
+# 避免破坏主程序按 slug/name 的台标与 EPG 映射。经 status() 暴露供诊断查看。
+QUALITY_NOTE = {
+    'dfws4k': '东方卫视4K：真 4K 分辨率但码率偏低(~2Mbps)，画质一般',
+    'hnws4k': '湖南卫视4K：实为 1080p 且码率极低(~0.5Mbps)，画质一般',
+}
 
 
 def _alt_slug(channel, index):
@@ -373,7 +397,7 @@ def _lookup(token, kind):
 def _headers_for(url, from_api):
     host = (urllib.parse.urlsplit(url).hostname or '').lower()
     headers = {'User-Agent': UA_OVERRIDE.get(host, UA), 'Accept': '*/*'}
-    if from_api:
+    if from_api or host in REFERER_HOSTS:
         headers['Referer'] = API_REFERER
     return headers
 
@@ -621,28 +645,41 @@ def is_alt_channel(slug):
 
 
 def _candidates(slug):
-    """返回 [(url, headers, is_rtmp, source)]：HLS 线路优先，RTMP 转封装最后兜底。"""
+    """返回 [(url, headers, is_rtmp, source)]，按优先级排序：
+    1) 探测确认的官方静态优质源（免 token，最稳，API 故障时仍可播）——首选；
+    2) API 新鲜签名地址；3) 公开备用线路；RTMP 转封装最后兜底。
+    同一地址在多个来源重复时去重，保持优先级顺序。"""
+    http_cands = []
+    rtmp_cands = []
+    # 1) 首选：官方静态优质源
+    for static_url in PRIMARY_STATIC.get(slug, []):
+        http_cands.append((static_url, _headers_for(static_url, False), False, 'zgst4k-static'))
+    # 2) 次选：API 新鲜地址
     api = {}
     api_error = None
     try:
         api = _ensure_api()
     except Exception as exc:
         api_error = exc
-    http_cands = []
-    rtmp_cands = []
     api_url = api.get(slug) or ''
     if api_url:
         if api_url.startswith(('http://', 'https://')):
             http_cands.append((api_url, _headers_for(api_url, True), False, 'zgst4k'))
         elif api_url.startswith('rtmp://'):
             rtmp_cands.append((api_url, {}, True, 'zgst4k-rtmp'))
-    for static_url in PRIMARY_STATIC.get(slug, []):
-        http_cands.append((static_url, _headers_for(static_url, False), False, 'zgst4k-static'))
+    # 3) 公开备用线路
     for alt in FZ_ALT.get(slug, []):
         http_cands.append((alt, _headers_for(alt, False), False, 'zgst4k-alt'))
     if not http_cands and not rtmp_cands and api_error is not None:
         raise api_error
-    return http_cands + rtmp_cands
+    seen = set()
+    ordered = []
+    for cand in http_cands + rtmp_cands:
+        if cand[0] in seen:
+            continue
+        seen.add(cand[0])
+        ordered.append(cand)
+    return ordered
 
 
 def relay_playlist(slug, proto, host):
@@ -767,5 +804,6 @@ def status():
         restream = len([1 for e in _restream.values() if e['proc'].poll() is None])
     return {'channels': len(CHANNELS), 'api_ok': api_ok, 'api_age': age,
             'api_error': api_error, 'recent_ok': ok_cnt, 'recent_err': err_cnt,
-            'restream': restream}
+            'restream': restream, 'quality_notes': dict(QUALITY_NOTE),
+            'static_preferred': sorted(PRIMARY_STATIC)}
 

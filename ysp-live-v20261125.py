@@ -50,7 +50,7 @@ try :
     from providers import multicast as _mc 
 except Exception :
     _mc =None 
-__version__ = '20261224e'
+__version__ = '20261224f'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新

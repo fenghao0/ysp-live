@@ -10,6 +10,50 @@ const TIME_WINDOW_PARAMS = new Set(['playseek', 'start', 'end', 'utc', 'lutc', '
 const PORT = parseInt(process.env.YSP_ENGINE_PORT || process.env.PORT || process.argv[2] || '8787', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 
+// ---- 央视频网页版 DRM 解密线路（/web/<slug>.m3u8 + /drm-seg）----
+// 网页版 PC 取流在 get_live_info 返回 encrypt=2 的加扰 TS，需要网页播放器同款 wasm
+// （ysp-web-drm/cmg.worker.js）解密并重封装为干净 TS。仅 /web/ 路由开放 DRM，
+// 原有 /live/ 路由保持拒绝 encrypt=2，不影响央视高码率/设备协议回退逻辑。
+const path = require('path');
+const DRM_DIR = path.join(__dirname, 'ysp-web-drm');
+let drmDecoder = null;
+let drmReady = false;
+let drmError = '';
+let drmRemux = null;
+let drmChain = Promise.resolve();
+const drmCache = new Map();
+const DRM_CACHE_MAX = 32;
+const drmInflight = new Map();
+function drmInit() {
+  try {
+    const dec = require(path.join(DRM_DIR, 'decoder.js'));
+    drmRemux = require(path.join(DRM_DIR, 'remux.js')).remuxSegment;
+    dec.createDecoder().then(d => {
+      drmDecoder = d; drmReady = true;
+      console.log('[ysp-engine] 央视频网页版 DRM 解密器就绪 initRet=0x' + ((d.initRet >>> 0).toString(16)));
+    }).catch(e => {
+      drmError = (e && e.message) ? e.message : String(e);
+      console.error('[ysp-engine] 央视频网页版 DRM 解密器初始化失败: ' + drmError);
+    });
+  } catch (e) {
+    drmError = (e && e.message) ? e.message : String(e);
+    console.error('[ysp-engine] 央视频网页版 DRM 模块不可用: ' + drmError);
+  }
+}
+function drmWithDecoder(fn) {
+  const p = drmChain.then(() => fn(drmDecoder), () => fn(drmDecoder));
+  drmChain = p.then(() => {}, () => {});
+  return p;
+}
+function drmCacheGet(key) {
+  if (!drmCache.has(key)) return null;
+  const v = drmCache.get(key); drmCache.delete(key); drmCache.set(key, v); return v;
+}
+function drmCacheSet(key, buf) {
+  drmCache.set(key, buf);
+  while (drmCache.size > DRM_CACHE_MAX) drmCache.delete(drmCache.keys().next().value);
+}
+
 const CHANNELS = { "cctv1": { "name": "CCTV-1 综合", "cnlid": "2024078201", "livepid": "600001859", "defn": "fhd" }, "cctv2": { "name": "CCTV-2 财经", "cnlid": "2024075401", "livepid": "600001800", "defn": "fhd" }, "cctv3": { "name": "CCTV-3 综艺", "cnlid": "2024068501", "livepid": "600001801", "defn": "fhd" }, "cctv4": { "name": "CCTV-4 中文国际", "cnlid": "2029797101", "livepid": "600001814", "defn": "fhd" }, "cctv5": { "name": "CCTV-5 体育", "cnlid": "2024078401", "livepid": "600001818", "defn": "fhd" }, "cctv5p": { "name": "CCTV-5+ 体育赛事", "cnlid": "2024078001", "livepid": "600001817", "defn": "fhd" }, "cctv6": { "name": "CCTV-6 电影", "cnlid": "2013693901", "livepid": "600108442", "defn": "fhd" }, "cctv7": { "name": "CCTV-7 国防军事", "cnlid": "2024072001", "livepid": "600004092", "defn": "fhd" }, "cctv8": { "name": "CCTV-8 电视剧", "cnlid": "2029793001", "livepid": "600001803", "defn": "fhd" }, "cctv9": { "name": "CCTV-9 纪录", "cnlid": "2024078601", "livepid": "600004078", "defn": "fhd" }, "cctv10": { "name": "CCTV-10 科教", "cnlid": "2024078701", "livepid": "600001805", "defn": "fhd" }, "cctv11": { "name": "CCTV-11 戏曲", "cnlid": "2027248701", "livepid": "600001806", "defn": "fhd" }, "cctv12": { "name": "CCTV-12 社会与法", "cnlid": "2027248801", "livepid": "600001807", "defn": "fhd" }, "cctv13": { "name": "CCTV-13 新闻", "cnlid": "2029797201", "livepid": "600001811", "defn": "fhd" }, "cctv14": { "name": "CCTV-14 少儿", "cnlid": "2027248901", "livepid": "600001809", "defn": "fhd" }, "cctv15": { "name": "CCTV-15 音乐", "cnlid": "2027249001", "livepid": "600001815", "defn": "fhd" }, "cctv16": { "name": "CCTV-16 奥林匹克", "cnlid": "2027249101", "livepid": "600098637", "defn": "fhd" }, "cctv164k": { "name": "CCTV-16 4K", "cnlid": "2027249301", "livepid": "600099502", "defn": "fhd" }, "cctv17": { "name": "CCTV-17 农业农村", "cnlid": "2027249401", "livepid": "600001810", "defn": "fhd" }, "cctv4k": { "name": "CCTV-4K 超高清", "cnlid": "2029810301", "livepid": "600002264", "defn": "fhd" }, "cctv8k": { "name": "CCTV-8K 超高清", "cnlid": "2026774101", "livepid": "600156816", "defn": "fhd" }, "cgtn": { "name": "CGTN", "cnlid": "2024181701", "livepid": "600014550", "defn": "fhd" }, "cgtnfr": { "name": "CGTN 法语", "cnlid": "2024181801", "livepid": "600084704", "defn": "fhd" }, "cgtnru": { "name": "CGTN 俄语", "cnlid": "2024181901", "livepid": "600084758", "defn": "fhd" }, "cgtnar": { "name": "CGTN 阿拉伯语", "cnlid": "2024182001", "livepid": "600084782", "defn": "fhd" }, "cgtnes": { "name": "CGTN 西班牙语", "cnlid": "2024182101", "livepid": "600084744", "defn": "fhd" }, "cgtndoc": { "name": "CGTN 纪录", "cnlid": "2024182301", "livepid": "600084781", "defn": "fhd" }, "cctvfyjc": { "name": "CCTV 风云剧场", "cnlid": "2025637102", "livepid": "600099658", "defn": "shd" }, "cctvdyjc": { "name": "CCTV 第一剧场", "cnlid": "2026874202", "livepid": "600099655", "defn": "shd" }, "cctvhjjc": { "name": "CCTV 怀旧剧场", "cnlid": "2026874302", "livepid": "600099620", "defn": "shd" }, "bjws": { "name": "北京卫视", "cnlid": "2024052703", "livepid": "600002309", "defn": "fhd" }, "jsws": { "name": "江苏卫视", "cnlid": "2024171103", "livepid": "600002521", "defn": "fhd" }, "dfws": { "name": "东方卫视", "cnlid": "2024054503", "livepid": "600002483", "defn": "fhd" }, "zjws": { "name": "浙江卫视", "cnlid": "2024054703", "livepid": "600002520", "defn": "fhd" }, "hnws": { "name": "湖南卫视", "cnlid": "2024054803", "livepid": "600002475", "defn": "fhd" }, "hbws": { "name": "湖北卫视", "cnlid": "2024171203", "livepid": "600002508", "defn": "fhd" }, "gdws": { "name": "广东卫视", "cnlid": "2024060903", "livepid": "600002485", "defn": "fhd" }, "gxws": { "name": "广西卫视", "cnlid": "2024060703", "livepid": "600002509", "defn": "fhd" }, "hljws": { "name": "黑龙江卫视", "cnlid": "2029797003", "livepid": "600002498", "defn": "fhd" }, "hainanws": { "name": "海南卫视", "cnlid": "2024055603", "livepid": "600002506", "defn": "fhd" }, "cqws": { "name": "重庆卫视", "cnlid": "2024061103", "livepid": "600002531", "defn": "fhd" }, "szws": { "name": "深圳卫视", "cnlid": "2024061303", "livepid": "600002481", "defn": "fhd" }, "scws": { "name": "四川卫视", "cnlid": "2024061403", "livepid": "600002516", "defn": "fhd" }, "henanws": { "name": "河南卫视", "cnlid": "2029797303", "livepid": "600002525", "defn": "fhd" }, "dnws": { "name": "东南卫视", "cnlid": "2024061503", "livepid": "600002484", "defn": "fhd" }, "gzws": { "name": "贵州卫视", "cnlid": "2024061603", "livepid": "600002490", "defn": "fhd" }, "jxws": { "name": "江西卫视", "cnlid": "2024061703", "livepid": "600002503", "defn": "fhd" }, "lnws": { "name": "辽宁卫视", "cnlid": "2024171303", "livepid": "600002505", "defn": "fhd" }, "ahws": { "name": "安徽卫视", "cnlid": "2024171403", "livepid": "600002532", "defn": "fhd" }, "hebws": { "name": "河北卫视", "cnlid": "2024171503", "livepid": "600002493", "defn": "fhd" }, "sdws": { "name": "山东卫视", "cnlid": "2029787903", "livepid": "600002513", "defn": "fhd" }, "tjws": { "name": "天津卫视", "cnlid": "2019927003", "livepid": "600152137", "defn": "fhd" }, "jlws": { "name": "吉林卫视", "cnlid": "2025561503", "livepid": "600190405", "defn": "fhd" }, "saxws": { "name": "陕西卫视", "cnlid": "2029795103", "livepid": "600190400", "defn": "fhd" }, "nxws": { "name": "宁夏卫视", "cnlid": "2025608503", "livepid": "600190737", "defn": "fhd" }, "nmgws": { "name": "内蒙古卫视", "cnlid": "2025561203", "livepid": "600190401", "defn": "fhd" }, "ynws": { "name": "云南卫视", "cnlid": "2025561303", "livepid": "600190402", "defn": "fhd" }, "shanxiws": { "name": "山西卫视", "cnlid": "2025560803", "livepid": "600190407", "defn": "fhd" }, "gsws": { "name": "甘肃卫视", "cnlid": "2025561703", "livepid": "600190408", "defn": "fhd" }, "qhws": { "name": "青海卫视", "cnlid": "2025559103", "livepid": "600190406", "defn": "fhd" }, "xizangws": { "name": "西藏卫视", "cnlid": "2025558003", "livepid": "600190403", "defn": "fhd" }, "xjws": { "name": "新疆卫视", "cnlid": "2050898603", "livepid": "600152138", "defn": "fhd" }, "cetv1": { "name": "CETV-1", "cnlid": "2022823801", "livepid": "600171827", "defn": "fhd" }, "guoxue": { "name": "国学频道", "cnlid": "2029360403", "livepid": "600213139", "defn": "fhd" } };
 const ALIAS_MAP = { "anhuiws": "ahws", "beijingws": "bjws", "cctv16hd": "cctv16", "cctv5plus": "cctv5p", "cctvdiyijuchang": "cctvdyjc", "cctvfengyunjuchang": "cctvfyjc", "cctvhuaijiujuchang": "cctvhjjc", "cgtnalaboyu": "cgtnar", "cgtneyu": "cgtnru", "cgtnfayu": "cgtnfr", "cgtnwaiyujilu": "cgtndoc", "cgtnxibanyayu": "cgtnes", "chongqingws": "cqws", "dongfangws": "dfws", "fujiandongnanws": "dnws", "guangdongws": "gdws", "guangxiws": "gxws", "guizhouws": "gzws", "hebeiws": "hebws", "heilongjiangws": "hljws", "hubeiws": "hbws", "hunanws": "hnws", "jiangsuws": "jsws", "jiangxiws": "jxws", "jilinws": "jlws", "liaoningws": "lnws", "neimengguws": "nmgws", "ningxiaws": "nxws", "qinghaiws": "qhws", "shandongws": "sdws", "shannxiws": "saxws", "shenzhenws": "szws", "sichuanws": "scws", "tianjinws": "tjws", "xinjiangws": "xjws", "yunnanws": "ynws", "zhejiangws": "zjws" };
 
@@ -298,6 +342,7 @@ function httpGetBuffer(targetUrl, headers = {}) {
 // 整份列表缓存 30 秒会让播放器反复播放同一批分片。
 const playlistCache = new Map();
 const PLAYURL_TTL_MS = 20000;
+const PLAYURL_TTL_DRM_MS = 6000; // 网页版 playurl 带 svrtime，缓存过久会让 m3u8 窗口滞后于直播
 
 function fetchUpstreamM3u8(playurl) {
   return httpGet(playurl, {
@@ -306,7 +351,7 @@ function fetchUpstreamM3u8(playurl) {
   });
 }
 
-function rewriteEnginePlaylist(text, playurl) {
+function rewriteEnginePlaylist(text, playurl, drm) {
   const lines = text.split('\n');
   const outLines = [];
   for (const line of lines) {
@@ -319,24 +364,26 @@ function rewriteEnginePlaylist(text, playurl) {
       if (!fullSegUrl.startsWith('http://') && !fullSegUrl.startsWith('https://')) {
         fullSegUrl = new url.URL(trimmed, playurl).toString();
       }
-      outLines.push('http://127.0.0.1:' + PORT + '/segment?url=' + encodeURIComponent(fullSegUrl));
+      outLines.push('http://127.0.0.1:' + PORT + (drm ? '/drm-seg?url=' : '/segment?url=') + encodeURIComponent(fullSegUrl));
     }
   }
   return outLines.join('\n') + '\n';
 }
 
-async function resolveChannelLive(slug) {
+async function resolveChannelLive(slug, opts) {
+  const allowDrm = !!(opts && opts.allowDrm);
   const canonical = ALIAS_MAP[slug] || slug;
   const meta = CHANNELS[canonical];
   if (!meta) return null;
 
   const now = Date.now();
   const cached = playlistCache.get(canonical);
-  if (cached && now - cached.time < PLAYURL_TTL_MS) {
+  const ttlMs = allowDrm ? PLAYURL_TTL_DRM_MS : PLAYURL_TTL_MS;
+  if (cached && now - cached.time < ttlMs && (!!cached.drm) === allowDrm) {
     try {
       const res = await fetchUpstreamM3u8(cached.playurl);
       if (res.statusCode === 200 && res.data.includes('#EXTM3U')) {
-        return rewriteEnginePlaylist(res.data, cached.playurl);
+        return rewriteEnginePlaylist(res.data, cached.playurl, !!cached.drm);
       }
     } catch (e) { /* 缓存地址失效则重新解析 */ }
     playlistCache.delete(canonical);
@@ -434,7 +481,8 @@ async function resolveChannelLive(slug) {
   }
   // 2026-12-19: get_live_info 里 encrypt=2 的线路（waibao/live-dtocnc 等）是 DRM 加扰流，
   // 切片无法解码（FFmpeg 报错、VideoToolbox BadData、画面灰绿）。直接拒绝，避免把灰流交给播放器。
-  if (Number(liveJson.data.encrypt) === 2) {
+  const isDrm = Number(liveJson.data.encrypt) === 2;
+  if (isDrm && !allowDrm) {
     throw new Error('DRM encrypted stream rejected (encrypt=2, cdn=' + (liveJson.data.cdn_name || 'unknown') + ')');
   }
 
@@ -443,7 +491,7 @@ async function resolveChannelLive(slug) {
     playurl += liveJson.data.extended_param;
   }
 
-  playlistCache.set(canonical, { playurl, time: Date.now() });
+  playlistCache.set(canonical, { playurl, time: Date.now(), drm: isDrm });
 
   const m3u8Res = await fetchUpstreamM3u8(playurl);
 
@@ -451,7 +499,7 @@ async function resolveChannelLive(slug) {
     throw new Error('invalid upstream m3u8');
   }
 
-  return rewriteEnginePlaylist(m3u8Res.data, playurl);
+  return rewriteEnginePlaylist(m3u8Res.data, playurl, isDrm);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -462,7 +510,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', version: VERSION, engine: 'ysp-engine' }));
+    res.end(JSON.stringify({ status: 'ok', version: VERSION, engine: 'ysp-engine', drm: { ready: drmReady, error: drmError } }));
     return;
   }
 
@@ -517,6 +565,59 @@ const server = http.createServer(async (req, res) => {
       res.end('segment error: ' + e.message + '\n');
     }
     return;
+  }
+
+  if (pathname === '/drm-seg') {
+    const targetUrl = parsed.searchParams.get('url');
+    if (!targetUrl) { res.writeHead(400, {'Content-Type':'text/plain'}); res.end('missing url\n'); return; }
+    let tp;
+    try { tp = new url.URL(targetUrl); } catch (e) { res.writeHead(400, {'Content-Type':'text/plain'}); res.end('invalid url\n'); return; }
+    const drmAllowedSuffixes = ['.cctv.cn', '.cctv.com', '.cctvpic.com', '.citvc.com', '.yangshipin.cn', '.cntv.cn', '.cntv.com', '.myqcloud.com', '.qqlive.com', '.gtimg.cn', '.smtcdns.net', '.smtcdns.com', '.tcdnlive.com', '.alicdn.com', '.alikunlun.com', '.wscdns.com', '.chinanetcenter.com', '.bdydns.com', '.ksyungslb.com', '.ks-cdn.com'];
+    const dthost = (tp.hostname || '').toLowerCase();
+    if ((tp.protocol !== 'http:' && tp.protocol !== 'https:') || !drmAllowedSuffixes.some(s => dthost === s.slice(1) || dthost.endsWith(s))) {
+      res.writeHead(403, {'Content-Type':'text/plain'}); res.end('forbidden segment url\n'); return;
+    }
+    if (!drmReady) { res.writeHead(503, {'Content-Type':'text/plain'}); res.end('drm decoder not ready: ' + (drmError || 'initializing') + '\n'); return; }
+    try {
+      const cachedSeg = drmCacheGet(targetUrl);
+      if (cachedSeg) {
+        res.writeHead(200, {'Content-Type':'video/mp2t','Content-Length':cachedSeg.length,'X-YSP-Source':'web-drm','X-DRM-Cache':'hit'});
+        res.end(cachedSeg); return;
+      }
+      let p = drmInflight.get(targetUrl);
+      if (!p) {
+        p = (async () => {
+          const resp = await httpGetBuffer(targetUrl, {
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36',
+            'Referer': 'https://www.yangshipin.cn/'
+          });
+          if (resp.statusCode !== 200) throw new Error('upstream HTTP ' + resp.statusCode);
+          const out = await drmWithDecoder(() => drmRemux(resp.buffer, drmDecoder));
+          drmCacheSet(targetUrl, out);
+          return out;
+        })();
+        drmInflight.set(targetUrl, p);
+        p.then(() => drmInflight.delete(targetUrl), () => drmInflight.delete(targetUrl));
+      }
+      const out = await p;
+      res.writeHead(200, {'Content-Type':'video/mp2t','Content-Length':out.length,'X-YSP-Source':'web-drm','X-DRM-Cache':'miss'});
+      res.end(out);
+    } catch (e) {
+      res.writeHead(502, {'Content-Type':'text/plain'}); res.end('drm segment error: ' + (e && e.message) + '\n');
+    }
+    return;
+  }
+
+  let webMatch = pathname.match(/^\/web\/([\w-]+)\.m3u8$/);
+  if (webMatch) {
+    const wslug = webMatch[1];
+    try {
+      const pl = await resolveChannelLive(wslug, { allowDrm: true });
+      if (pl) { res.writeHead(200, {'Content-Type':'application/vnd.apple.mpegurl','X-YSP-Source':'web-drm'}); res.end(pl); return; }
+    } catch (e) {
+      res.writeHead(502, {'Content-Type':'text/plain'}); res.end('web resolve error: ' + (e && e.message) + '\n'); return;
+    }
+    res.writeHead(404, {'Content-Type':'text/plain'}); res.end('unknown channel\n'); return;
   }
 
   let match = pathname.match(/^\/live\/([\w-]+)\.m3u8$/);
@@ -578,6 +679,7 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log('[ysp-engine v' + VERSION + '] listening on http://' + HOST + ':' + PORT);
+  drmInit();
 });
 process.on('SIGINT', () => {
   server.close(() => process.exit(0));

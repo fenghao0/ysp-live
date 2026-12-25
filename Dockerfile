@@ -13,6 +13,7 @@ RUN if [ -f /etc/apk/repositories ]; then sed -i 's#dl-cdn.alpinelinux.org#mirro
 WORKDIR /app
 COPY ysp-live-v20261125.py /app/ysp-live-v20261125.py
 COPY ysp-engine.js /app/ysp-engine.js
+COPY ysp-web-drm /app/ysp-web-drm
 COPY check_v20261125_startup.py /app/check_v20261125_startup.py
 COPY providers /app/providers
 COPY logos /app/logos

@@ -50,7 +50,11 @@ try :
     from providers import multicast as _mc 
 except Exception :
     _mc =None 
-__version__ = '20261224f'
+try :
+    from providers import yspweb as _yspweb 
+except Exception :
+    _yspweb =None 
+__version__ = '20261225a'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2656,13 +2660,28 @@ def _recover_jce_channels_after_15006 ():
         return 
     ok_cnt =0 
     for ch in cands :
-        if ch .slug in FORCE_BK or _gehua_primary (ch )or _jce_15006_active ():
+        if ch .slug in FORCE_BK or _jce_15006_active ():
+            continue 
+        if _web_primary (ch ):
+            try :
+                if web_refresh (ch ):
+                    ch .mode ='web'
+                    ch .web_fail_streak =0
+                    ch .entered_backup_at =0.0
+                    ch .backup_fail_count =0
+                    build_playlist (ch ,holdback =True )
+                    ch .last_error =''
+                    ok_cnt +=1 
+            except Exception :
+                pass 
+            continue 
+        if _gehua_primary (ch ):
             continue 
         if _try_recover_jce (ch ,is_foreground =False ):
             build_playlist (ch ,holdback =True )
             ch .last_error =''
             ok_cnt +=1 
-    log (f'[JCE] 15006 恢复回切完成：已将 {ok_cnt}/{len(cands)} 个备用线路频道切回 JCE 主线路',min_interval =30.0 )
+    log (f'[JCE] 15006 恢复回切完成：已将 {ok_cnt}/{len(cands)} 个备用线路频道切回主线路',min_interval =30.0 )
 class JceGatewayBlocked (RuntimeError ):
     """15006 保护期内业务侧跳过 25312 直接走备线（区别于 35005/冷却限流 JceRateLimited）。"""
     pass 
@@ -2725,6 +2744,12 @@ BACKUP_DOWN_MEMORY =1800.0  # 备线失败后保持熔断判定的时长（30 �
 _WS_GEHUA_PRIMARY_RAW =os .environ .get ('YSP_WS_GEHUA_SLUGS','hebws').strip ().lower ()
 WS_GEHUA_PRIMARY_ALL =_WS_GEHUA_PRIMARY_RAW in ('all','*')
 WS_GEHUA_PRIMARY_SLUGS ={s .strip ()for s in _WS_GEHUA_PRIMARY_RAW .split (',')if s .strip ()}
+# 卫视网页版主线路开关（央视频网页版 PC 取流 encrypt=2 加扰流，由伴生引擎 /web/ 解密中转）：
+# 默认 all = 所有有网页版源的卫视（32 路歌华卫视 + CETV-1 + 国学频道）优先走网页版主线路；
+# 歌华白名单（YSP_WS_GEHUA_SLUGS，默认 hebws）仍优先歌华。填 none/0 关闭，或逗号分隔 slug 白名单。
+_WS_WEB_PRIMARY_RAW =os .environ .get ('YSP_WS_WEB_PRIMARY','all').strip ().lower ()
+WS_WEB_PRIMARY_ALL =_WS_WEB_PRIMARY_RAW in ('all','*')
+WS_WEB_PRIMARY_SLUGS ={s .strip ()for s in _WS_WEB_PRIMARY_RAW .split (',')if s .strip ()}
 _backup_events :deque =deque ()
 _backup_health_lock =threading .Lock ()
 _backup_last_fail_at =0.0 
@@ -3804,9 +3829,14 @@ class Channel :
         self .last_error =''
         self .last_ok =0.0 
         self .mode =('gehua' if (_gehuaws is not None and _gehuaws .has_channel (slug )
-                                 and (WS_GEHUA_PRIMARY_ALL or slug in WS_GEHUA_PRIMARY_SLUGS ))else 'jce')
+                                 and (WS_GEHUA_PRIMARY_ALL or slug in WS_GEHUA_PRIMARY_SLUGS ))else (
+                    'web' if (_yspweb is not None and _yspweb .has_channel (slug )
+                              and (WS_WEB_PRIMARY_ALL or slug in WS_WEB_PRIMARY_SLUGS ))else 'jce'))
         self .gehua_retry_at =0.0  # 歌华主线路失败回退 JCE 后，到点再试歌华
         self .gehua_fail_streak =0  # 歌华连续失败次数（主线路白名单防抖用）
+        self .web_retry_at =0.0  # 网页版主线路失败后，到点再试网页版
+        self .web_fail_streak =0  # 网页版连续失败次数（主线路防抖用）
+        self .web_playlist =''
         self .last_pdt =''
         self .jce_m3u8_url =''
         self .jce_url_soft_expire =0.0 
@@ -4083,8 +4113,39 @@ def gehua_refresh (ch ):
     return True 
 def _gehua_primary (ch ):
     return bool (_has_gehua (ch )and (WS_GEHUA_PRIMARY_ALL or ch .slug in WS_GEHUA_PRIMARY_SLUGS ))
+def _has_web (ch ):
+    return bool (_yspweb and _yspweb .has_channel (ch .slug ))
+def _web_primary (ch ):
+    return bool (_has_web (ch )and not _gehua_primary (ch )
+                 and (WS_WEB_PRIMARY_ALL or ch .slug in WS_WEB_PRIMARY_SLUGS ))
 def _default_mode (ch ):
-    return 'gehua' if _gehua_primary (ch )else 'jce'
+    if _gehua_primary (ch ):
+        return 'gehua'
+    if _web_primary (ch ):
+        return 'web'
+    return 'jce'
+def _reset_to_default (ch ):
+    """空闲会话结束后回到该频道的默认主线路（FORCE_BK 强制 BK 的频道保持不变）。"""
+    if ch .slug in FORCE_BK :
+        return
+    d =_default_mode (ch )
+    if ch .mode !=d :
+        ch .mode =d
+        ch .gehua_retry_at =0.0
+        ch .web_retry_at =0.0
+def web_refresh (ch ):
+    # 央视频网页版线路（PC 取流 encrypt=2 加扰流，由伴生引擎解密并重写为网关中转分片）。
+    if not _has_web (ch ):
+        raise RuntimeError ('该频道无央视频网页版线路')
+    host =ch .req_host or f'localhost:{server_port }'
+    proto =ch .req_proto or 'http'
+    pl =_yspweb .playlist_for (ch .slug ,proto ,host )
+    if not pl or '#EXTM3U' not in pl or '#EXTINF:' not in pl :
+        raise RuntimeError ('央视频网页版播放列表无效')
+    with ch .lock :
+        ch .web_playlist =pl
+        ch .last_error =''
+    return True
 def _gehua_primary_refresh (ch ,is_foreground ):
     """白名单内的卫视主线路走中国视听歌华。返回 True/False 表示已处理，None 表示走原有 JCE/BK 逻辑。
     防抖动策略：单次歌华失败先沿用现有歌华列表原地重试（不记录全局备线熔断），连续 >=3 次失败才临时回退；
@@ -4120,6 +4181,21 @@ def _gehua_primary_refresh (ch ,is_foreground ):
             if streak >=3 :
                 _backup_record (False )
             log (f'[{ch .slug}] 歌华主线路连续 {streak} 次失败，尝试临时回退 (15006={_jce_15006_active()})',min_interval=10.0 )
+            if _has_web (ch ):
+                try :
+                    ch .mode ='web'
+                    if web_refresh (ch ):
+                        ch .web_fail_streak =0
+                        ch .entered_backup_at =time .time ()
+                        ch .backup_fail_count =0
+                        ch .last_error =''
+                        ch .last_ok =time .time ()
+                        log (f'[{ch .slug}] 歌华主线路失败，已临时回退央视频网页版线路',min_interval=10.0 )
+                        return True
+                except JceClientDisconnected :
+                    return False
+                except Exception :
+                    pass
             if _jce_15006_active ():
                 # 15006 期间 JCE 必败，不消耗 JCE 闸门；直接尝试 BK 作为最后兜底
                 jce_error =JceGatewayBlocked ('15006 active')
@@ -4156,7 +4232,7 @@ def _gehua_primary_refresh (ch ,is_foreground ):
             ch .mode ='gehua'
             return False 
         return False 
-    if ch .mode in ('jce','bk')and time .time ()>=getattr (ch ,'gehua_retry_at',0.0 ):
+    if ch .mode in ('jce','bk','web')and time .time ()>=getattr (ch ,'gehua_retry_at',0.0 ):
         try :
             ok =gehua_refresh (ch )
             if ok :
@@ -4176,7 +4252,115 @@ def _gehua_primary_refresh (ch ,is_foreground ):
             ch .gehua_fail_streak =int (getattr (ch ,'gehua_fail_streak',0 )or 0 )+1 
             if ch .gehua_fail_streak >=3 :
                 _backup_record (False )
+            if ch .mode == 'web':
+                # 歌华主线路尚未恢复，继续刷新网页版备用线路，不切走
+                try :
+                    if web_refresh (ch ):
+                        ch .last_error =''
+                        ch .last_ok =time .time ()
+                        return True
+                except JceClientDisconnected :
+                    return False
+                except Exception :
+                    return None 
     return None 
+def _web_primary_refresh (ch ,is_foreground ):
+    """网页版主线路（央视频网页版）刷新与回退。返回 True/False 表示已处理，None 表示交给后续逻辑。
+    防抖：单次网页版失败先沿用现有列表原地重试，连续 >=3 次失败才回退；回退顺序：
+    歌华（独立体系，覆盖 32 路卫视）→ JCE（非 15006 保护期）→ BK（最后兜底）。"""
+    if ch .mode =='web':
+        try :
+            ok =web_refresh (ch )
+            if ok :
+                ch .web_fail_streak =0
+                ch .web_retry_at =0.0
+                ch .backup_fail_count =0
+                ch .last_error =''
+                ch .last_ok =time .time ()
+                return True
+        except JceClientDisconnected :
+            return False
+        except Exception as web_error :
+            streak =int (getattr (ch ,'web_fail_streak',0 )or 0 )+1
+            ch .web_fail_streak =streak
+            with ch .lock :
+                has_pl =bool (ch .web_playlist and '#EXTM3U' in ch .web_playlist )
+            if streak <3 and has_pl :
+                log (f'[{ch .slug}] 网页版主线路第 {streak} 次刷新失败，沿用现有列表原地重试: {type(web_error).__name__}: {str(web_error)[:60]}',min_interval=10.0 )
+                ch .last_error =('Web transient: %s'%web_error )[:120]
+                ch .last_ok =time .time ()
+                return True
+            ch .web_retry_at =time .time ()+(20.0 if not has_pl else 30.0 )
+            log (f'[{ch .slug}] 网页版主线路连续 {streak} 次失败，尝试临时回退: {type(web_error).__name__}: {str(web_error)[:80]}',min_interval=10.0 )
+            if _has_gehua (ch ):
+                try :
+                    ch .mode ='gehua'
+                    ok =gehua_refresh (ch )
+                    _backup_record (ok )
+                    if ok :
+                        ch .entered_backup_at =time .time ()
+                        ch .backup_fail_count =0
+                        ch .last_error =''
+                        ch .last_ok =time .time ()
+                        log (f'[{ch .slug}] 网页版主线路失败，已临时回退歌华线路',min_interval=10.0 )
+                        return True
+                except JceClientDisconnected :
+                    return False
+                except Exception as gh_error :
+                    _backup_record (False )
+                    log (f'[{ch .slug}] 歌华线路不可用，继续回退: {type(gh_error).__name__}: {str(gh_error)[:60]}',min_interval=10.0 )
+            if not _jce_15006_active ():
+                try :
+                    ok =jce_refresh (ch ,is_foreground =is_foreground )
+                except JceClientDisconnected :
+                    return False
+                except Exception :
+                    ok =False
+                if ok :
+                    ch .mode ='jce'
+                    ch .entered_backup_at =time .time ()
+                    ch .backup_fail_count =0
+                    ch .last_error =''
+                    ch .last_ok =time .time ()
+                    log (f'[{ch .slug}] 网页版主线路失败，已临时回退 JCE 线路',min_interval=10.0 )
+                    return True
+            try :
+                ch .mode ='bk'
+                ok =bk_refresh (ch )
+            except JceClientDisconnected :
+                return False
+            except Exception as bk_error :
+                ch .last_error =('Web: %s; BK: %s'%(web_error ,bk_error ))[:160]
+                ch .mode ='web'
+                return False
+            if ok :
+                ch .backup_fail_count =0
+                ch .last_error =''
+                ch .last_ok =time .time ()
+                log (f'[{ch .slug}] 网页版/歌华/JCE 暂不可用，已回退 BK 线路',min_interval=10.0 )
+                return True
+            ch .mode ='web'
+            return False
+        return False
+    if ch .mode in ('jce','gehua','bk')and time .time ()>=getattr (ch ,'web_retry_at',0.0 ):
+        try :
+            ok =web_refresh (ch )
+            if ok :
+                ch .mode ='web'
+                ch .web_fail_streak =0
+                ch .web_retry_at =0.0
+                ch .entered_backup_at =0.0
+                ch .backup_fail_count =0
+                ch .last_error =''
+                ch .last_ok =time .time ()
+                log (f'[{ch .slug}] 已切回央视频网页版主线路',min_interval=15.0 )
+                return True
+        except JceClientDisconnected :
+            return False
+        except Exception :
+            ch .web_retry_at =time .time ()+20.0
+            ch .web_fail_streak =int (getattr (ch ,'web_fail_streak',0 )or 0 )+1
+    return None
 JCE_RECOVER_ENABLED =os .environ .get ('YSP_JCE_RECOVER','1').lower ()not in ('0','false','no')
 JCE_RECOVER_WAIT_MAX =12.0  # JCE 冷却剩余不超过此值时，等待其结束后回切主线路
 def _try_recover_jce (ch ,is_foreground :bool =False )->bool :
@@ -4193,6 +4377,23 @@ def _try_recover_jce (ch ,is_foreground :bool =False )->bool :
         ch .backup_fail_count =0 
         log (f'[{ch.slug}] 备用线路持续失败，已回切 JCE 主线路',min_interval =15.0 )
     return bool (ok )
+def _try_recover_primary (ch ,is_foreground :bool =False )->bool :
+    """备用线路驻留超时/持续失败后，按默认主线路回切一次（网页版主线路优先试网页版）。"""
+    if _web_primary (ch ):
+        try :
+            ok =web_refresh (ch )
+        except JceClientDisconnected :
+            return False
+        except Exception as e :
+            ch .last_error =('Web: %s: %s'%(type (e ).__name__ ,str (e )))[:120]
+            return False
+        if ok :
+            ch .mode ='web'
+            ch .backup_fail_count =0
+            ch .web_fail_streak =0
+            log (f'[{ch.slug}] 已回切央视频网页版主线路',min_interval =15.0 )
+        return bool (ok )
+    return _try_recover_jce (ch ,is_foreground =is_foreground )
 def _fallback_after_jce (ch ,jce_error ,is_foreground ):
     # 线路优先级：JCE（主）→ 歌华（卫视备用）→ BK（最后兜底）。
     # BK 对多数卫视返回 403 且重试耗时长，所以歌华可用时先切歌华，歌华也失败再回退 BK。
@@ -4213,6 +4414,19 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
                 return True 
         return False 
     ch .entered_backup_at =time .time ()
+    if _has_web (ch ):
+        ch .mode = 'web'
+        log (f'[{ch.slug}] JCE 异常/限流，切换央视频网页版线路: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
+        try :
+            ok =web_refresh (ch )
+            if ok :
+                ch .web_fail_streak =0
+                return True
+        except JceClientDisconnected :
+            return False
+        except Exception as web_error :
+            ch .web_retry_at =time .time ()+20.0
+            log (f'[{ch.slug}] 央视频网页版线路不可用，继续歌华/BK: {type(web_error).__name__}: {str(web_error)[:80]}', min_interval=10.0)
     if _has_gehua (ch ):
         ch .mode = 'gehua'
         log (f'[{ch.slug}] JCE 异常/限流，切换歌华备用线路: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
@@ -4248,6 +4462,10 @@ def refresh_once (ch ,is_foreground :bool =False ):
         _handled =_gehua_primary_refresh (ch ,is_foreground )
         if _handled is not None :
             return _handled 
+    if _web_primary (ch ):
+        _handled =_web_primary_refresh (ch ,is_foreground )
+        if _handled is not None :
+            return _handled 
     if ch.mode in ('bk', 'gehua'):
         # 备用线路（歌华/BK）持续失败时，若 JCE 冷却已过则回切主线路，
         # 避免一次短暂 JCE 限流导致频道永久卡在 403 备线上（JCE 早已恢复却回不去）。
@@ -4263,7 +4481,7 @@ def refresh_once (ch ,is_foreground :bool =False ):
             # 无论回切成功与否都重置驻留计时：失败时避免每轮都撞 JCE 闸门，
             # 至少间隔 BACKUP_MAX_STAY_SEC 再试一次。
             ch .entered_backup_at =time .time ()
-            if _try_recover_jce (ch ,is_foreground =is_foreground ):
+            if _try_recover_primary (ch ,is_foreground =is_foreground ):
                 ch .entered_backup_at =0.0 
                 ch .last_error ='' 
                 ch .last_ok =time .time ()
@@ -4321,10 +4539,47 @@ def refresh_once (ch ,is_foreground :bool =False ):
             if JCE_RECOVER_ENABLED and cd_rem <=JCE_RECOVER_WAIT_MAX and not _jce_15006_active ():
                 if cd_rem >0 :
                     time .sleep (cd_rem +0.2 )
-                ok =_try_recover_jce (ch ,is_foreground =is_foreground )
+                ok =_try_recover_primary (ch ,is_foreground =is_foreground )
                 if not ok :
                     return False 
             else :
+                return False
+    elif ch.mode == 'web':
+        # 歌华主线路回退到网页版线路后的日常刷新（网页版主线路频道已在上方 _web_primary_refresh 处理）。
+        try:
+            ok = web_refresh(ch)
+            if ok:
+                ch.backup_fail_count = 0
+                ch.web_fail_streak = 0
+                ch.last_error = ''
+                ch.last_ok = time.time()
+                return True
+            return False
+        except JceClientDisconnected:
+            return False
+        except Exception as web_err:
+            ch.last_error = ('Web: %s: %s' % (type(web_err).__name__, str(web_err)))[:120]
+            if not _jce_15006_active():
+                try:
+                    if jce_refresh(ch, is_foreground=is_foreground):
+                        ch.mode = 'jce'
+                        ch.last_error = ''
+                        ch.last_ok = time.time()
+                        log(f'[{ch.slug}] 网页版线路不可用，回退 JCE 线路', min_interval=15.0)
+                        return True
+                except JceClientDisconnected:
+                    return False
+                except Exception:
+                    pass
+            try:
+                ch.mode = 'bk'
+                ok = bk_refresh(ch)
+                return bool(ok)
+            except JceClientDisconnected:
+                return False
+            except Exception as bk_err:
+                ch.mode = 'web'
+                ch.last_error = ('Web: %s; BK: %s' % (web_err, bk_err))[:160]
                 return False
     else:
         try:
@@ -4370,7 +4625,7 @@ def refresh_loop (ch ):
         # JCE 时移接口按 IP 限流（约 10 秒 1 次）。已切走的频道在无人请求时暂停后台刷新，
         # 避免闲置频道继续占用配额、拖慢当前正在观看频道的刷新与换台。
         # 歌华/BK 备用线路同样在无人观看时暂停，避免空闲频道持续刷 403 抢占全局流控与换台速度。
-        if ch.mode in ('jce', 'gehua', 'bk'):
+        if ch.mode in ('jce', 'gehua', 'bk', 'web'):
             idle_gap =time .time ()-ch .last_access 
             if idle_gap >12.0 :
                 time .sleep (0.5 )
@@ -4389,12 +4644,10 @@ def refresh_loop (ch ):
         if fails >=3 and not (ch .mode in ('bk','gehua')and backup_down ()):
             time .sleep (30 )
         else :
-            time .sleep (REFRESH_INTERVAL )
-    # 本次观看会话结束：若当前停留在歌华/BK 备用线路，重置回 JCE，
-    # 下次重新进入该频道时仍优先尝试主线路 JCE。
-    if ch.mode == 'gehua' or (ch.mode == 'bk' and ch.slug not in FORCE_BK):
-        ch.mode = _default_mode(ch)
-        ch.gehua_retry_at = 0.0
+            time .sleep (2.0 if ch .mode == 'web' else REFRESH_INTERVAL )
+    # 本次观看会话结束：若当前停留在备用线路，重置回该频道的默认主线路，
+    # 下次重新进入该频道时仍优先尝试主线路。
+    _reset_to_default(ch)
     log (f'[{ch .slug }] 空闲超时，已停止后台拉取',min_interval =10.0 )
 def ensure_channel (ch ):
     global _latest_channel_slug ,_latest_channel_ts 
@@ -4411,7 +4664,7 @@ def ensure_channel (ch ):
         else :
             thread_dead =ch .thread is None or not ch .thread .is_alive ()
             idle_age =now -ch .last_ok 
-            cache_stale =idle_age >IDLE_TIMEOUT or (not ch .segments and (not ch .bk_playlist )and (not ch .gehua_playlist ))
+            cache_stale =idle_age >IDLE_TIMEOUT or (not ch .segments and (not ch .bk_playlist )and (not ch .gehua_playlist )and (not ch .web_playlist ))
             # 空闲重播秒开：停看超过 IDLE_TIMEOUT 但仍在 REPLAY_REUSE_MAX_AGE 内、
             # 且留有旧 JCE 分片缓冲与已下发播放列表时，不清空、不阻塞等 JCE 重新签名，
             # 让播放器先用旧列表起播；后台线程随后拉新时移窗口并平滑追加新片。
@@ -4422,6 +4675,7 @@ def ensure_channel (ch ):
                 and ch .last_built_playlist and '#EXTM3U'in ch .last_built_playlist 
             )
             jce_stale =(not replay_reuse )and ch.mode == 'jce' and bool (ch.segments) and (now - ch.last_ok) > 15.0
+            web_stale =(not replay_reuse )and ch .mode == 'web' and bool (ch .web_playlist )and (now - ch .last_ok )> 3.0
             if cache_stale and not replay_reuse :
                 ch .segments .clear ()
                 ch .order .clear ()
@@ -4429,15 +4683,14 @@ def ensure_channel (ch ):
                 ch .last_pdt =''
                 ch .bk_playlist =''
                 ch .gehua_playlist =''
+                ch .web_playlist =''
                 ch .jce_fail_count =0
                 # 空闲超时后的新会话重新从主线路开始（FORCE_BK 强制 BK 的频道保持不变）
-                if ch .mode == 'gehua' or (ch .mode == 'bk' and ch .slug not in FORCE_BK ):
-                    ch .mode = _default_mode(ch)
-                    ch .gehua_retry_at = 0.0
+                _reset_to_default(ch)
                 need_fetch =True 
             else :
                 need_fetch =False 
-            if need_fetch or thread_dead or jce_stale :
+            if need_fetch or thread_dead or jce_stale or web_stale :
                 ch ._starting =True 
             else :
                 return 
@@ -4450,8 +4703,11 @@ def ensure_channel (ch ):
         elif jce_stale :
             # 已有旧分片可播：最多等 3 秒拿新窗口，拿不到就先用旧分片起播，后台继续刷新补齐。
             coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =3.0 )
+        elif web_stale :
+            # 网页版线路窗口短（3~5 片），空闲恢复或列表稍旧时同步换新窗口，避免播放器拿到过期列表跳片。
+            coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =4.0 )
         with ch .lock :
-            has_data =bool (ch .segments or ch .bk_playlist or ch .gehua_playlist )
+            has_data =bool (ch .segments or ch .bk_playlist or ch .gehua_playlist or ch .web_playlist )
         if thread_dead and has_data :
             ch .thread =threading .Thread (target =refresh_loop ,args =(ch ,),daemon =True )
             ch .thread .start ()
@@ -4465,6 +4721,13 @@ def build_playlist (ch ,holdback :bool =True ):
             if res :
                 ch .last_built_playlist =res 
                 ch.last_built_source = 'gehua'
+                ch .last_built_time =time .time ()
+            return res 
+        if ch.mode == 'web' and ch.web_playlist:
+            res =ch .web_playlist 
+            if res :
+                ch .last_built_playlist =res 
+                ch.last_built_source = 'web'
                 ch .last_built_time =time .time ()
             return res 
         if ch.mode == 'bk' and ch.bk_playlist:
@@ -4730,10 +4993,11 @@ class Handler (BaseHTTPRequestHandler ):
             "huashijie":(_hsj .status ()if _hsj else {"provider":"huashijie","enabled":False}),
             "zgst4k":(_zgst4k .status ()if _zgst4k else {"provider":"zgst4k","channels":0}),
             "gehua":(_gehuaws .status ()if _gehuaws else {"provider":"gehua","channels":0}),
+            "web":(_yspweb .status ()if _yspweb else {"provider":"yspweb","channels":0}),
             "multicast":(_mc .status ()if _mc else {"provider":"multicast","enabled":False}),
             "jce_15006":{"active":_jce_15006_active (),"remaining_sec":int (_jce_15006_remaining ())},
             "official_epg":_official_epg_status (),
-            "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/epg.xml","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts"]
+            "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/epg.xml","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts","/web_s/<id>.ts"]
             }
             self ._send (200 ,json .dumps (health_data ,ensure_ascii =False ,indent =2 ),'application/json; charset=utf-8',head_only =head_only )
             return 
@@ -4848,7 +5112,10 @@ class Handler (BaseHTTPRequestHandler ):
                 info .append (f"超高清分组: 卫视 4K {_zg_st ['channels']} 路 + 央视 4K/8K 3 路, 同频道多线路 {len (_zgst4k .alt_channel_list ())} 条, 上游地址={'正常' if _zg_st ['api_ok'] else '未就绪'}(缓存 {_zg_st ['api_age']}s), 近 2 分钟成功 {_zg_st ['recent_ok']} 路/失败 {_zg_st ['recent_err']} 路, RTMP 转封装 {_zg_st ['restream']} 路, 错误={_zg_st ['api_error'] or '无'}")
             if _gehuaws :
                 _gh_st =_gehuaws .status ()
-                info .append (f"卫视歌华备用线路: 覆盖 {_gh_st ['channels']} 路卫视 (JCE→歌华→BK), 地址缓存 {_gh_st ['url_cached']} 路, 近 2 分钟成功 {_gh_st ['recent_ok']} 路/失败 {_gh_st ['recent_err']} 路, 分片缓存 {_gh_st ['seg_cache_mb']}MB, 错误={_gh_st ['last_error'] or '无'}")
+                info .append (f"卫视歌华备用线路: 覆盖 {_gh_st ['channels']} 路卫视 (网页版→歌华→JCE→BK), 地址缓存 {_gh_st ['url_cached']} 路, 近 2 分钟成功 {_gh_st ['recent_ok']} 路/失败 {_gh_st ['recent_err']} 路, 分片缓存 {_gh_st ['seg_cache_mb']}MB, 错误={_gh_st ['last_error'] or '无'}")
+            if _yspweb :
+                _wb_st =_yspweb .status ()
+                info .append (f"卫视央视频网页版线路: 覆盖 {_wb_st ['channels']} 路卫视, 引擎端口 {_wb_st ['engine_port']}, 近 2 分钟成功 {_wb_st ['recent_ok']} 路/失败 {_wb_st ['recent_err']} 路, 分片缓存 {_wb_st ['seg_cache_mb']}MB, 错误={_wb_st ['last_error'] or '无'}")
             if _mc :
                 try :
                     _mc_st =_mc .status ()
@@ -5153,6 +5420,22 @@ class Handler (BaseHTTPRequestHandler ):
             st ,ctype ,data ,extra =res 
             self ._send (st ,data ,ctype ,head_only =head_only ,extra_headers =extra )
             return 
+        m_wb_s =re .match (r'^/web_s/([0-9a-f]{16})\.ts$',path )
+        if m_wb_s :
+            if not _yspweb :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            try :
+                res =_yspweb .segment (m_wb_s .group (1 ),self .headers .get ('Range'))
+            except Exception as e :
+                self ._send (502 ,f'央视频网页版线路分片暂不可用: {e }\n',head_only =head_only )
+                return 
+            if not res :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            st ,ctype ,data ,extra =res 
+            self ._send (st ,data ,ctype ,head_only =head_only ,extra_headers =extra )
+            return 
         m_hsj =re .match (r'^/(hsj_[0-9a-f]+)\.m3u8$',path )
         if m_hsj :
             if not _hsj or not _hsj .enabled ():
@@ -5318,6 +5601,8 @@ class Handler (BaseHTTPRequestHandler ):
                 swr_age =12.0 
             if swr_age <5.0 :
                 swr_age =5.0 
+            if cached_source == 'web':
+                swr_age =min (swr_age ,3.0 )
             if (cached_pl and cached_age <swr_age and refresh_thread_alive and refresh_recent
                     and '#EXTM3U' in cached_pl):
                 if cached_age >3.0 and 'trigger_background_refresh'in globals ():
@@ -5462,6 +5747,11 @@ def main ():
     args =ap .parse_args ()
     server_port =args .port 
     engine_port =args .engine_port 
+    if _yspweb :
+        try :
+            _yspweb .set_engine_port (engine_port )
+        except Exception :
+            pass 
     if args .cache_mb >0 :
         global_ts_cache =TsSegmentCache (max_mb =args .cache_mb )
     here =os .path .dirname (os .path .abspath (__file__ ))
@@ -5543,13 +5833,16 @@ def main ():
         log ('华视界扩展线路: '+('已启用 (随 /all.m3u 输出, 海外分组独立订阅 /overseas.m3u, ?hsj=0 可关闭)' if _hsj .enabled () else '未配置 (设置 YSP_HSJ_TOKEN 后启用)'))
     if _zgst4k :
         log (f'超高清分组: 已启用 (随 /all.m3u 输出在卫视之后, 央视 4K/8K 3 路 + 卫视 4K {len (_zgst4k .channel_list ())} 路 + 同频道多线路 {len (_zgst4k .alt_channel_list ())} 条, ?group=超高清 可单独订阅)')
+    if _yspweb :
+        _wb_names ='全部有网页版源的卫视'if WS_WEB_PRIMARY_ALL else (', '.join (sorted (WS_WEB_PRIMARY_SLUGS ))or '无')
+        log (f'卫视央视频网页版线路: 已启用 (覆盖 {len (_yspweb .CHANNELS )} 路卫视, 主线路={_wb_names}; 失败依次回退 歌华 → JCE → BK)')
     if _gehuaws :
-        log (f'卫视备用线路: 歌华已启用 (覆盖 {len (_gehuaws .CHANNELS )} 路卫视, 线路优先级 JCE 主线路 → 歌华备用 → BK 兜底; JCE 限流/失败自动切歌华)')
+        log (f'卫视备用线路: 歌华已启用 (覆盖 {len (_gehuaws .CHANNELS )} 路卫视, 线路优先级 网页版主线路 → 歌华 → JCE → BK; JCE 限流/失败自动切歌华)')
         if WS_GEHUA_PRIMARY_ALL :
-            log ('卫视主线路覆盖: 全部有歌华源的卫视优先歌华(中国视听)，失败回退 JCE → BK')
+            log ('卫视主线路覆盖: 全部有歌华源的卫视优先歌华(中国视听)，失败回退 网页版 → JCE → BK')
         elif WS_GEHUA_PRIMARY_SLUGS :
             _names =[f"{s}({_gehuaws .CHANNELS [s ][0]})" if s in _gehuaws .CHANNELS else s for s in sorted (WS_GEHUA_PRIMARY_SLUGS )]
-            log ('卫视主线路覆盖: %s 优先歌华(中国视听)，其余卫视保持 JCE 主线路'%', '.join (_names ))
+            log ('卫视主线路覆盖: %s 优先歌华(中国视听)，其余卫视优先网页版主线路（失败回退 歌华 → JCE → BK）'%', '.join (_names ))
     if _mc :
         if _mc .enabled ():
             log ('组播分组: 已启用 (自动识别本机国内IP归属省份+运营商, 央视+卫视每频道一条最佳直连组播地址, 随 /all.m3u 在超高清之后输出, 独立订阅 /mc.m3u, YSP_MC_REGION 可覆盖)')

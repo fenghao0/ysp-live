@@ -104,6 +104,8 @@ _seg_inflight = {}        # token -> threading.Event
 _seg_cache_lock = threading.Lock()
 _last_ok = {}             # slug -> timestamp
 _last_error = {}          # slug -> str
+_last_ok_ts = 0.0           # 全局最近一次成功时间
+_last_err_ts = 0.0          # 全局最近一次失败时间
 
 
 class GehuaError(RuntimeError):
@@ -213,6 +215,7 @@ def _rewrite_playlist(text, base_url, proto, host):
 
 
 def playlist_for(slug, proto, host):
+    global _last_ok_ts, _last_err_ts
     if slug not in CHANNELS:
         raise GehuaError('该频道无歌华备用线路')
     key = (slug, proto, host)
@@ -230,12 +233,14 @@ def playlist_for(slug, proto, host):
         message = '%s: %s' % (type(exc).__name__, str(exc)[:100])
         with _lock:
             _last_error[slug] = message
+            _last_err_ts = time.time()
         raise GehuaError(message) from None
     with _lock:
         if len(_pl_cache) > 256:
             _pl_cache.clear()
         _pl_cache[key] = (text, time.time())
         _last_ok[slug] = time.time()
+        _last_ok_ts = time.time()
         _last_error.pop(slug, None)
     return text
 
@@ -414,9 +419,11 @@ def status():
         ok_cnt = len([1 for ts in _last_ok.values() if now - ts < 120])
         err_cnt = len(_last_error)
         last_error = next(reversed(_last_error.values()), '') if _last_error else ''
+        ok_ts, err_ts = _last_ok_ts, _last_err_ts
     with _seg_cache_lock:
         cache_mb = round(_seg_cache_bytes / 1048576.0, 1)
     return {'provider': 'gehua', 'channels': len(CHANNELS), 'url_cached': url_cached,
             'recent_ok': ok_cnt, 'recent_err': err_cnt, 'seg_cache_mb': cache_mb,
-            'last_error': last_error}
+            'last_error': last_error, 'last_ok_at': int(ok_ts), 'last_error_at': int(err_ts),
+            'last_ok_age_sec': (int(now - ok_ts) if ok_ts else None), 'last_error_age_sec': (int(now - err_ts) if err_ts else None)}
 

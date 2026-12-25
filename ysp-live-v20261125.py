@@ -54,7 +54,7 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261225a'
+__version__ = '20261225b'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2508,7 +2508,7 @@ def _wrap (cmd ,body ,reqid ,id_obj :dict |None =None ):
 # 命中后的一段时间内，央视跳过换台防抖直接走设备协议 10M 高码率，
 # 避免先出 1080p(BK 糊流/403) 再等 10 秒；JCE 恢复正常后自动清除标记。
 JCE_15006_HOLD_SEC =float (os .environ .get ('YSP_JCE_15006_HOLD_SEC','3600')or 3600 )
-JCE_15006_PROBE_INTERVAL_SEC =float (os .environ .get ('YSP_JCE_15006_PROBE_SEC','120')or 120 )
+JCE_15006_PROBE_INTERVAL_SEC =float (os .environ .get ('YSP_JCE_15006_PROBE_SEC','300')or 300 )
 _jce_15006_until =0.0 
 _jce_15006_lock =threading .RLock ()
 _jce_15006_state_path =''
@@ -2781,6 +2781,31 @@ def backup_down ()->bool :
         # 熔断记忆：最近一次备线探测失败且此后没有成功，记忆期内持续判定不可用。
         return (_backup_last_fail_at >_backup_last_ok_at 
                 and (now -_backup_last_fail_at )<=BACKUP_DOWN_MEMORY )
+
+# 线路健康时间线（/health lines）：记录每条线路最近一次成功/失败时间，便于观察恢复时刻
+_LINE_HEALTH ={}
+_LINE_HEALTH_LOCK =threading .Lock ()
+def _line_mark (name :str ,ok :bool ,err :str ='')->None :
+    now =time .time ()
+    with _LINE_HEALTH_LOCK :
+        d =_LINE_HEALTH .setdefault (name ,{'last_ok_at':0.0 ,'last_error_at':0.0 ,'last_error':''})
+        if ok :
+            d ['last_ok_at']=now 
+            d ['last_error']=''
+        else :
+            d ['last_error_at']=now 
+            d ['last_error']=(err or '')[:120 ]
+def _line_health_snapshot ()->dict :
+    now =time .time ()
+    out ={}
+    with _LINE_HEALTH_LOCK :
+        for k ,d in _LINE_HEALTH .items ():
+            ok_at =d ['last_ok_at']; err_at =d ['last_error_at']
+            out [k ]={'last_ok_at':int (ok_at ),'last_error_at':int (err_at ),
+                      'last_ok_age_sec':(int (now -ok_at )if ok_at else None ),
+                      'last_error_age_sec':(int (now -err_at )if err_at else None ),
+                      'last_error':d ['last_error']}
+    return out
 
 def _send_jce_timeshift_once (body :bytes ,ident :dict )->dict :
     CMD =25312 
@@ -3847,6 +3872,8 @@ class Channel :
         self .last_client_left_at =0.0 
         self .bk_urls =[]
         self .bk_urls_time =0.0 
+        self .bk_url_down ={}  # BK 单地址 403 冷却表: url -> 解冻时间戳
+        self .bk_retry_at =0.0  # BK 整条线路冷却到期时间（全地址 403 后退避 60s）
         self .bk_playlist =''
         self .gehua_playlist =''
         self .jce_fail_count =0 
@@ -4008,7 +4035,12 @@ def defn_label (defn ):
         return '720p'
     return defn or '1080p'
 def jce_refresh (ch ,is_foreground :bool =False ):
-    segs =jce_fetch (ch ,is_foreground =is_foreground )
+    try :
+        segs =jce_fetch (ch ,is_foreground =is_foreground )
+    except Exception as exc :
+        _line_mark ('jce',False ,'%s: %s'%(type (exc ).__name__ ,str (exc )[:100 ]))
+        raise 
+    _line_mark ('jce',True )
     new_urls :list [str ]=[]
     with ch .lock :
         added =0 
@@ -4057,16 +4089,39 @@ def jce_refresh (ch ,is_foreground :bool =False ):
         for url in new_urls [-3 :]:
             prefetch_ts_segment (url )
     return True 
+BK_URL_COOLDOWN_SEC =60.0  # BK 单地址 403/429 后冷却秒数：冷却期内换另一地址，全部冷却则直接等待
 def bk_refresh (ch ):
-    global_flow_limiter .wait_slot ()
     now =time .time ()
+    if now <getattr (ch ,'bk_retry_at',0.0 ):
+        raise RuntimeError ('BK 冷却中')
+    down =getattr (ch ,'bk_url_down',None )
+    if down is None :
+        down ={}; ch .bk_url_down =down 
+    for k in [k for k ,v in down .items ()if v <=now ]:
+        down .pop (k ,None )
+    def _avail ():
+        return [u for u in ch .bk_urls if u not in down ]
     if now -ch .bk_urls_time >BK_URL_TTL or not ch .bk_urls :
-        ch .bk_urls =bk_playurls (ch .sid ,ch .pid ,ch .defn )
+        if ch .bk_urls and not _avail ():
+            ch .bk_retry_at =now +BK_URL_COOLDOWN_SEC 
+            _line_mark ('bk',False ,'all urls cooling down')
+            raise RuntimeError ('BK 地址全部冷却中')
+        global_flow_limiter .wait_slot ()
+        try :
+            ch .bk_urls =bk_playurls (ch .sid ,ch .pid ,ch .defn )
+        except Exception as e :
+            _line_mark ('bk',False ,'%s: %s'%(type (e ).__name__ ,str (e )[:100 ]))
+            raise 
         ch .bk_urls_time =now 
         log (f'[{ch .slug }] bkliveinfo 备用通道就绪 ({len (ch .bk_urls )} 地址)',min_interval =60.0 )
+    avail =_avail ()
+    if not avail :
+        ch .bk_retry_at =now +BK_URL_COOLDOWN_SEC 
+        _line_mark ('bk',False ,'all urls cooling down')
+        raise RuntimeError ('BK 地址全部冷却中')
     last_err =''
     for attempt in range (2 ):
-        for u in list (ch .bk_urls ):
+        for u in list (avail ):
             try :
                 pl =fetch_abs_playlist (u )
                 if '#EXTM3U'not in pl or '#EXTINF:'not in pl :
@@ -4074,14 +4129,19 @@ def bk_refresh (ch ):
                 with ch .lock :
                     ch .bk_playlist =pl 
                     ch .last_error =''
+                ch .bk_retry_at =0.0 
+                _line_mark ('bk',True )
                 return True 
             except urllib .error .HTTPError as e :
                 last_err ='HTTPError: HTTP %s'%e .code 
+                if e .code in (403 ,429 ):
+                    down [u ]=time .time ()+BK_URL_COOLDOWN_SEC 
                 continue 
             except Exception as e :
                 last_err ='%s: %s'%(type (e ).__name__ ,e )
         if attempt ==0 :
             log (f'[{ch.slug}] BK 播放列表拉取失败: {last_err}，刷新备用地址后重试', min_interval=10.0)
+            global_flow_limiter .wait_slot ()
             try :
                 refreshed_urls =bk_playurls (ch .sid ,ch .pid ,ch .defn )
                 if refreshed_urls:
@@ -4092,8 +4152,13 @@ def bk_refresh (ch ):
                     last_err =last_err + '; refreshed URL list is empty'
             except Exception as refresh_error:
                 last_err =last_err + '; URL refresh: %s: %s' % (type(refresh_error).__name__, refresh_error)
+            avail =_avail ()
+            if not avail :
+                break 
     ch .bk_urls =[]
     ch .bk_urls_time =0 
+    ch .bk_retry_at =time .time ()+BK_URL_COOLDOWN_SEC 
+    _line_mark ('bk',False ,last_err [:100 ])
     log (f'[{ch.slug}] BK 连续拉取失败: {last_err[:160]}', min_interval=10.0)
     raise RuntimeError (last_err [:120 ]or 'bk playlist failed')
 def _has_gehua (ch ):
@@ -4104,13 +4169,18 @@ def gehua_refresh (ch ):
         raise RuntimeError ('该频道无歌华备用线路')
     host =ch .req_host or f'localhost:{server_port }'
     proto =ch .req_proto or 'http'
-    pl =_gehuaws .playlist_for (ch .slug ,proto ,host )
-    if not pl or '#EXTM3U' not in pl or '#EXTINF:' not in pl :
-        raise RuntimeError ('歌华播放列表无效')
+    try :
+        pl =_gehuaws .playlist_for (ch .slug ,proto ,host )
+        if not pl or '#EXTM3U' not in pl or '#EXTINF:' not in pl :
+            raise RuntimeError ('歌华播放列表无效')
+    except Exception as exc :
+        _line_mark ('gehua',False ,'%s: %s'%(type (exc ).__name__ ,str (exc )[:100 ]))
+        raise
     with ch .lock :
-        ch .gehua_playlist =pl 
+        ch .gehua_playlist =pl
         ch .last_error =''
-    return True 
+    _line_mark ('gehua',True )
+    return True
 def _gehua_primary (ch ):
     return bool (_has_gehua (ch )and (WS_GEHUA_PRIMARY_ALL or ch .slug in WS_GEHUA_PRIMARY_SLUGS ))
 def _has_web (ch ):
@@ -4139,13 +4209,26 @@ def web_refresh (ch ):
         raise RuntimeError ('该频道无央视频网页版线路')
     host =ch .req_host or f'localhost:{server_port }'
     proto =ch .req_proto or 'http'
-    pl =_yspweb .playlist_for (ch .slug ,proto ,host )
-    if not pl or '#EXTM3U' not in pl or '#EXTINF:' not in pl :
-        raise RuntimeError ('央视频网页版播放列表无效')
+    try :
+        pl =_yspweb .playlist_for (ch .slug ,proto ,host )
+        if not pl or '#EXTM3U' not in pl or '#EXTINF:' not in pl :
+            raise RuntimeError ('央视频网页版播放列表无效')
+    except Exception as exc :
+        _line_mark ('web',False ,'%s: %s'%(type (exc ).__name__ ,str (exc )[:100 ]))
+        raise
     with ch .lock :
         ch .web_playlist =pl
         ch .last_error =''
+    _line_mark ('web',True )
     return True
+GEHUA_RETRY_BASE_SEC =30.0
+GEHUA_RETRY_MAX_SEC =600.0
+def _gehua_backoff_delay (streak :int )->float :
+    # 歌华失败重试指数退避（30s→1m→2m→4m→8m→10m 上限）+±20% 抖动，成功即复位；
+    # 避免 403 封禁期间每 20~30s 重试导致 WAF 封禁续期，让出口 IP 冷却。
+    n =max (1 ,min (int (streak ),6 ))
+    base =min (GEHUA_RETRY_MAX_SEC ,GEHUA_RETRY_BASE_SEC *(2 **(n -1 )))
+    return base *random .uniform (0.8 ,1.2 )
 def _gehua_primary_refresh (ch ,is_foreground ):
     """白名单内的卫视主线路走中国视听歌华。返回 True/False 表示已处理，None 表示走原有 JCE/BK 逻辑。
     防抖动策略：单次歌华失败先沿用现有歌华列表原地重试（不记录全局备线熔断），连续 >=3 次失败才临时回退；
@@ -4174,10 +4257,10 @@ def _gehua_primary_refresh (ch ,is_foreground ):
                     ch .last_error =('Gehua transient: %s'%gh_error )[:120 ]
                     ch .last_ok =time .time ()
                     return True 
-                ch .gehua_retry_at =time .time ()+20.0 
+                ch .gehua_retry_at =time .time ()+_gehua_backoff_delay (streak )
                 log (f'[{ch .slug}] 歌华主线路连续 {streak} 次失败且无缓存列表，准备临时回退: {type(gh_error).__name__}',min_interval=10.0 )
             else :
-                ch .gehua_retry_at =time .time ()+30.0 
+                ch .gehua_retry_at =time .time ()+_gehua_backoff_delay (streak )
             if streak >=3 :
                 _backup_record (False )
             log (f'[{ch .slug}] 歌华主线路连续 {streak} 次失败，尝试临时回退 (15006={_jce_15006_active()})',min_interval=10.0 )
@@ -4239,6 +4322,7 @@ def _gehua_primary_refresh (ch ,is_foreground ):
                 _backup_record (True )
                 ch .mode ='gehua'
                 ch .gehua_fail_streak =0 
+                ch .gehua_retry_at =0.0 
                 ch .entered_backup_at =0.0 
                 ch .backup_fail_count =0 
                 ch .last_error =''
@@ -4248,8 +4332,8 @@ def _gehua_primary_refresh (ch ,is_foreground ):
         except JceClientDisconnected :
             return False 
         except Exception :
-            ch .gehua_retry_at =time .time ()+20.0 
             ch .gehua_fail_streak =int (getattr (ch ,'gehua_fail_streak',0 )or 0 )+1 
+            ch .gehua_retry_at =time .time ()+_gehua_backoff_delay (ch .gehua_fail_streak )
             if ch .gehua_fail_streak >=3 :
                 _backup_record (False )
             if ch .mode == 'web':
@@ -4996,6 +5080,7 @@ class Handler (BaseHTTPRequestHandler ):
             "web":(_yspweb .status ()if _yspweb else {"provider":"yspweb","channels":0}),
             "multicast":(_mc .status ()if _mc else {"provider":"multicast","enabled":False}),
             "jce_15006":{"active":_jce_15006_active (),"remaining_sec":int (_jce_15006_remaining ())},
+            "lines":_line_health_snapshot (),
             "official_epg":_official_epg_status (),
             "routes":["/","/all.m3u","/mc.m3u","/overseas.m3u","/diag","/health","/epg.xml","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts","/web_s/<id>.ts"]
             }

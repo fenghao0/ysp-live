@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import os
 import re
 import threading
 import time
@@ -54,6 +55,8 @@ SEG_CACHE_MAX_BYTES = 96 * 1024 * 1024
 SEG_PARALLEL = 6
 SEG_PARALLEL_MIN = 256 * 1024
 SEGMENT_HEADERS = {'User-Agent': API_UA, 'Accept': '*/*'}
+# 上游返回 401/403/404（WAF/鉴权封禁）后的线路级冷却秒数：冷却期内不再向上游发请求，避免续期封禁
+BLOCK_COOLDOWN_SEC = float(os.environ.get('YSP_GEHUA_403_COOLDOWN_SEC', '600') or 600)
 
 # 中国视听「歌华」卫视列表（columnId=33）频道名 -> code
 CHANNELS = {
@@ -106,6 +109,8 @@ _last_ok = {}             # slug -> timestamp
 _last_error = {}          # slug -> str
 _last_ok_ts = 0.0           # 全局最近一次成功时间
 _last_err_ts = 0.0          # 全局最近一次失败时间
+_blocked_until = 0.0        # 线路级封禁冷却截止时间（401/403/404 后置位）
+_blocked_reason = ''        # 最近一次封禁原因
 
 
 class GehuaError(RuntimeError):
@@ -214,13 +219,35 @@ def _rewrite_playlist(text, base_url, proto, host):
     return '\n'.join(out) + '\n'
 
 
+def _is_block_error(exc):
+    """判断异常是否为封禁类错误（401/403/404）。"""
+    if isinstance(exc, urllib.error.HTTPError) and getattr(exc, 'code', None) in (401, 403, 404):
+        return True
+    text = str(exc)
+    return any(m in text for m in ('HTTP Error 401', 'HTTP Error 403', 'HTTP Error 404',
+                                   'HTTP 401', 'HTTP 403', 'HTTP 404'))
+
+
+def _mark_blocked(reason):
+    global _blocked_until, _blocked_reason
+    with _lock:
+        _blocked_until = time.time() + max(0.0, BLOCK_COOLDOWN_SEC)
+        _blocked_reason = str(reason)[:100]
+
+
 def playlist_for(slug, proto, host):
-    global _last_ok_ts, _last_err_ts
+    global _last_ok_ts, _last_err_ts, _blocked_until, _blocked_reason
     if slug not in CHANNELS:
         raise GehuaError('该频道无歌华备用线路')
     key = (slug, proto, host)
     now = time.time()
     with _lock:
+        if now < _blocked_until:
+            message = 'GehuaCooldown: 歌华线路冷却中（剩余 %ds，上次: %s）' % (
+                int(_blocked_until - now), _blocked_reason)
+            _last_error[slug] = message[:100]
+            _last_err_ts = now
+            raise GehuaError(message)
         cached = _pl_cache.get(key)
     if cached and now - cached[1] < PLAYLIST_CACHE_TTL:
         return cached[0]
@@ -231,6 +258,8 @@ def playlist_for(slug, proto, host):
             raise GehuaError('歌华播放列表无分片')
     except Exception as exc:
         message = '%s: %s' % (type(exc).__name__, str(exc)[:100])
+        if _is_block_error(exc):
+            _mark_blocked(message)
         with _lock:
             _last_error[slug] = message
             _last_err_ts = time.time()
@@ -242,6 +271,8 @@ def playlist_for(slug, proto, host):
         _last_ok[slug] = time.time()
         _last_ok_ts = time.time()
         _last_error.pop(slug, None)
+        _blocked_until = 0.0
+        _blocked_reason = ''
     return text
 
 
@@ -420,10 +451,13 @@ def status():
         err_cnt = len(_last_error)
         last_error = next(reversed(_last_error.values()), '') if _last_error else ''
         ok_ts, err_ts = _last_ok_ts, _last_err_ts
+        cooldown = max(0, int(_blocked_until - now))
+        blocked_reason = _blocked_reason
     with _seg_cache_lock:
         cache_mb = round(_seg_cache_bytes / 1048576.0, 1)
     return {'provider': 'gehua', 'channels': len(CHANNELS), 'url_cached': url_cached,
             'recent_ok': ok_cnt, 'recent_err': err_cnt, 'seg_cache_mb': cache_mb,
+            'cooldown_remaining_sec': cooldown, 'blocked_reason': blocked_reason,
             'last_error': last_error, 'last_ok_at': int(ok_ts), 'last_error_at': int(err_ts),
             'last_ok_age_sec': (int(now - ok_ts) if ok_ts else None), 'last_error_age_sec': (int(now - err_ts) if err_ts else None)}
 

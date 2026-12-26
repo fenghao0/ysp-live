@@ -54,7 +54,7 @@ try :
     from providers import yspweb as _yspweb 
 except Exception :
     _yspweb =None 
-__version__ = '20261225b'
+__version__ = '20261225c'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2509,10 +2509,19 @@ def _wrap (cmd ,body ,reqid ,id_obj :dict |None =None ):
 # 避免先出 1080p(BK 糊流/403) 再等 10 秒；JCE 恢复正常后自动清除标记。
 JCE_15006_HOLD_SEC =float (os .environ .get ('YSP_JCE_15006_HOLD_SEC','3600')or 3600 )
 JCE_15006_PROBE_INTERVAL_SEC =float (os .environ .get ('YSP_JCE_15006_PROBE_SEC','300')or 300 )
+JCE_15006_PROBE_MAX_SEC =float (os .environ .get ('YSP_JCE_15006_PROBE_MAX_SEC','3600')or 3600 )
 _jce_15006_until =0.0 
 _jce_15006_lock =threading .RLock ()
 _jce_15006_state_path =''
 _jce_15006_last_probe_at =0.0 
+_jce_15006_probe_streak =0 
+def _jce_15006_probe_interval ()->float :
+    # 15006 恢复探测间隔：连续命中 15006 时指数退避（默认 5m→10m→20m→40m→60m 封顶），
+    # 避免每 5 分钟探测一次持续给网关"续期"导致 15006 长期不解除。
+    base =max (60.0 ,JCE_15006_PROBE_INTERVAL_SEC )
+    cap =max (base ,JCE_15006_PROBE_MAX_SEC )
+    n =max (0 ,min (int (_jce_15006_probe_streak ),10 ))
+    return min (cap ,base *(2 **n ))
 def _jce_15006_active ()->bool :
     with _jce_15006_lock :
         return time .time ()<_jce_15006_until 
@@ -2525,7 +2534,7 @@ def _jce_15006_persist ():
     try :
         tmp =_jce_15006_state_path +'.tmp'
         with open (tmp ,'w')as f :
-            json .dump ({'until':_jce_15006_until ,'saved_at':time .time ()},f )
+            json .dump ({'until':_jce_15006_until ,'saved_at':time .time (),'probe_streak':_jce_15006_probe_streak },f )
         os .replace (tmp ,_jce_15006_state_path )
     except Exception :
         pass 
@@ -2534,14 +2543,31 @@ def _jce_15006_set_until (until_ts ):
     with _jce_15006_lock :
         _jce_15006_until =float (until_ts or 0.0 )
     _jce_15006_persist ()
-def _jce_15006_hit ():
-    _jce_15006_set_until (time .time ()+JCE_15006_HOLD_SEC )
-    log ('[JCE] 时移网关 errCode=15006，进入 15006 保护（央视直出设备高码率，卫视优先歌华备线，后台低频探测恢复）',min_interval =120.0 )
+def _jce_15006_hit (from_probe =False ):
+    # from_probe=True：恢复探测再次命中 15006，探测间隔指数退避并把保护期续到下一次探测之后；
+    # from_probe=False：业务请求首次命中，退避复位、首次探测从基础间隔开始。
+    global _jce_15006_until ,_jce_15006_probe_streak ,_jce_15006_last_probe_at 
+    now =time .time ()
+    with _jce_15006_lock :
+        if from_probe :
+            _jce_15006_probe_streak =int (_jce_15006_probe_streak )+1 
+        else :
+            _jce_15006_probe_streak =0 
+            _jce_15006_last_probe_at =now 
+        interval =_jce_15006_probe_interval ()
+        hold =max (JCE_15006_HOLD_SEC ,interval +120.0 )
+        _jce_15006_until =now +hold 
+    _jce_15006_persist ()
+    log (f'[JCE] 时移网关 errCode=15006，进入 15006 保护（央视直出设备高码率，卫视优先歌华备线，后台探测退避至 {int(interval)}s 后重试）',min_interval =120.0 )
 def _jce_15006_clear ():
-    global _jce_15006_until 
+    global _jce_15006_until ,_jce_15006_probe_streak 
     with _jce_15006_lock :
         was_active =time .time ()<_jce_15006_until 
+        had_streak =bool (_jce_15006_probe_streak )
+        _jce_15006_probe_streak =0 
         if _jce_15006_until ==0.0 and not was_active :
+            if had_streak :
+                _jce_15006_persist ()
             return 
         _jce_15006_until =0.0 
     _jce_15006_persist ()
@@ -2552,21 +2578,24 @@ def _jce_15006_clear ():
         except Exception :
             pass 
 def init_jce_15006_state (data_dir :str ):
-    global _jce_15006_state_path ,_jce_15006_until 
+    global _jce_15006_state_path ,_jce_15006_until ,_jce_15006_probe_streak 
     if data_dir :
         _jce_15006_state_path =os .path .join (data_dir ,'jce-15006.json')
     with _jce_15006_lock :
         _jce_15006_until =0.0 
+        _jce_15006_probe_streak =0 
     if _jce_15006_state_path and os .path .isfile (_jce_15006_state_path ):
         try :
             with open (_jce_15006_state_path ,'r')as f :
                 d =json .load (f )
             until =float (d .get ('until')or 0.0 )
+            streak =max (0 ,int (d .get ('probe_streak')or 0 ))
             if until >time .time ():
-                # 重启后保留未过期的 15006 状态，同时给一个有限的保底窗口由恢复探测接管续期/清除
+                # 重启后保留未过期的 15006 状态与探测退避档位，同时给一个有限的保底窗口由恢复探测接管续期/清除
                 with _jce_15006_lock :
+                    _jce_15006_probe_streak =streak 
                     _jce_15006_until =min (until ,time .time ()+JCE_15006_HOLD_SEC )
-                log (f'[JCE] 已从磁盘恢复 15006 保护状态（剩余约 {int(_jce_15006_remaining())}s，后台探测确认中）')
+                log (f'[JCE] 已从磁盘恢复 15006 保护状态（剩余约 {int(_jce_15006_remaining())}s，探测退避档位 {streak}，后台探测确认中）')
         except Exception :
             pass 
 def _jce_gateway_call (cmd :int ,body_bytes :bytes ,timeout :float =12.0 ):
@@ -2610,7 +2639,7 @@ def _probe_jce_15006_once ()->str :
         log (f'[JCE] 15006 恢复探测网络异常: {type(e).__name__}: {e}',min_interval =300.0 )
         return 'error'
     if outer_err ==15006 :
-        _jce_15006_hit ()
+        _jce_15006_hit (from_probe =True )
         return 'blocked'
     if outer_err ==0 and inner_b :
         try :
@@ -2618,7 +2647,7 @@ def _probe_jce_15006_once ()->str :
         except Exception :
             inner_err =0 
         if inner_err ==15006 :
-            _jce_15006_hit ()
+            _jce_15006_hit (from_probe =True )
             return 'blocked'
         # 只要不是 15006（含正常 errCode=0 或普通限流 35005），说明 15006 拦截已解除
         _jce_15006_clear ()
@@ -2626,15 +2655,14 @@ def _probe_jce_15006_once ()->str :
     log (f'[JCE] 15006 恢复探测返回非 0 外层码 {outer_err}，保持观察',min_interval =300.0 )
     return 'error'
 def _jce_15006_probe_loop ():
-    # 后台低频探测：只在 15006 生效期间按固定间隔单发一次探测，不占用业务 JCE 全局闸门，不影响换台。
-    interval =max (60.0 ,JCE_15006_PROBE_INTERVAL_SEC )
+    # 后台低频探测：只在 15006 生效期间单发一次探测（连续命中按指数退避拉长间隔），不占用业务 JCE 全局闸门，不影响换台。
     while True :
         time .sleep (5.0 )
         try :
             if not _jce_15006_active ():
                 continue 
             now =time .time ()
-            if now -_jce_15006_last_probe_at <interval :
+            if now -_jce_15006_last_probe_at <_jce_15006_probe_interval ():
                 continue 
             _probe_jce_15006_once ()
         except Exception as e :
@@ -4229,6 +4257,15 @@ def _gehua_backoff_delay (streak :int )->float :
     n =max (1 ,min (int (streak ),6 ))
     base =min (GEHUA_RETRY_MAX_SEC ,GEHUA_RETRY_BASE_SEC *(2 **(n -1 )))
     return base *random .uniform (0.8 ,1.2 )
+def _gehua_is_block_error (exc )->bool :
+    # 歌华 401/403/404 属于 WAF/鉴权封禁类错误：重试只会续期封禁，必须立刻退避、不再原地重试。
+    if isinstance (exc ,urllib .error .HTTPError )and getattr (exc ,'code',None )in (401 ,403 ,404 ):
+        return True 
+    txt ='%s: %s'%(type (exc ).__name__ ,exc )
+    for marker in ('HTTP Error 401','HTTP Error 403','HTTP Error 404','HTTP 401','HTTP 403','HTTP 404','冷却中'):
+        if marker in txt :
+            return True 
+    return False 
 def _gehua_primary_refresh (ch ,is_foreground ):
     """白名单内的卫视主线路走中国视听歌华。返回 True/False 表示已处理，None 表示走原有 JCE/BK 逻辑。
     防抖动策略：单次歌华失败先沿用现有歌华列表原地重试（不记录全局备线熔断），连续 >=3 次失败才临时回退；
@@ -4249,9 +4286,10 @@ def _gehua_primary_refresh (ch ,is_foreground ):
         except Exception as gh_error :
             streak =int (getattr (ch ,'gehua_fail_streak',0 )or 0 )+1 
             ch .gehua_fail_streak =streak 
+            blocked =_gehua_is_block_error (gh_error )
             with ch .lock :
                 has_gh_pl =bool (ch .gehua_playlist and '#EXTM3U' in ch .gehua_playlist )
-            if streak <3 or (_jce_15006_active ()and has_gh_pl ):
+            if (not blocked )and (streak <3 or (_jce_15006_active ()and has_gh_pl )):
                 if has_gh_pl :
                     log (f'[{ch .slug}] 歌华主线路第 {streak} 次刷新失败，沿用现有歌华列表原地重试: {type(gh_error).__name__}: {str(gh_error)[:60]}',min_interval=10.0 )
                     ch .last_error =('Gehua transient: %s'%gh_error )[:120 ]
@@ -4261,6 +4299,8 @@ def _gehua_primary_refresh (ch ,is_foreground ):
                 log (f'[{ch .slug}] 歌华主线路连续 {streak} 次失败且无缓存列表，准备临时回退: {type(gh_error).__name__}',min_interval=10.0 )
             else :
                 ch .gehua_retry_at =time .time ()+_gehua_backoff_delay (streak )
+                if blocked :
+                    log (f'[{ch .slug}] 歌华返回封禁类错误（第 {streak} 次）: {type(gh_error).__name__}: {str(gh_error)[:80]}，跳过原地重试并退避 {int(max(0.0 ,ch .gehua_retry_at -time .time ()))}s',min_interval=10.0 )
             if streak >=3 :
                 _backup_record (False )
             log (f'[{ch .slug}] 歌华主线路连续 {streak} 次失败，尝试临时回退 (15006={_jce_15006_active()})',min_interval=10.0 )
@@ -4331,9 +4371,10 @@ def _gehua_primary_refresh (ch ,is_foreground ):
                 return True 
         except JceClientDisconnected :
             return False 
-        except Exception :
+        except Exception as gh_error :
             ch .gehua_fail_streak =int (getattr (ch ,'gehua_fail_streak',0 )or 0 )+1 
             ch .gehua_retry_at =time .time ()+_gehua_backoff_delay (ch .gehua_fail_streak )
+            log (f'[{ch.slug}] 歌华主线路重试仍失败（第 {ch.gehua_fail_streak} 次）: {type(gh_error).__name__}: {str(gh_error)[:80]}，退避 {int(max(0.0, ch.gehua_retry_at-time.time()))}s 后重试',min_interval=10.0)
             if ch .gehua_fail_streak >=3 :
                 _backup_record (False )
             if ch .mode == 'web':
